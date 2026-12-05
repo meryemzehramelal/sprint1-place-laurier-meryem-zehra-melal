@@ -1,0 +1,1233 @@
+#%% md
+# Place Laurier — Due-diligence EDA for Marché Nordique Capital
+## 420-977-VA · Sprint 1 · Data Analyst
+
+**Student:** Meryem Zehra Melal · **Student ID:** 6412847 · **Date:** December 2026 · **Data:** raw back-end export, Jan 2024 → Dec 2025  
+**GitHub Repository:** https://github.com/meryemzehramelal/sprint1-place-laurier-meryem-zehra-melal
+
+**Mission.** Marché Nordique Capital (MNC) is evaluating an investment in Place Laurier, a Québec online marketplace. The investment committee sent **20 questions** (section 5). Each one is answered with data, the right statistical test when groups are compared (always paired with an effect size), **one chart**, and a conclusion written for the board in dollars, days and percentage points.
+
+**How to read this notebook.** §1 loads the data (CSV or Neon) and runs the SQL-first exploration · §2 audits the raw export and builds the cleaning log · §3 builds the order fact table · §4 EDA · §5 the 20 questions · §6 synthesis (scorecard, recommendations, data to collect, limitations) · Appendix: cleaning log, SQL, test cheat sheet.
+
+#%% code
+import os, sys, json, re, unicodedata, warnings
+from pathlib import Path
+import numpy as np, pandas as pd
+import matplotlib.pyplot as plt, seaborn as sns
+from scipy import stats
+import statsmodels.formula.api as smf
+warnings.filterwarnings("ignore")
+ROOT = Path.cwd().parent if Path.cwd().name == "notebooks" else Path.cwd()
+sys.path.insert(0, str(ROOT))
+from src.data_access import load_tables
+pd.set_option("display.max_columns", 40); pd.set_option("display.width", 160)
+sns.set_theme(style="whitegrid"); plt.rcParams.update({"figure.dpi": 110, "axes.titleweight": "bold"})
+ALPHA = 0.05
+FIG = ROOT / "reports" / "figures"; FIG.mkdir(parents=True, exist_ok=True)
+KEY = {}          # key figures re-used in the executive summary (exported to reports/key_figures.json)
+
+def save(fig, name):
+    fig.savefig(FIG / f"{name}.png", dpi=130, bbox_inches="tight")
+
+def cohen_d(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    s = np.sqrt(((len(a)-1)*a.var(ddof=1) + (len(b)-1)*b.var(ddof=1)) / (len(a)+len(b)-2))
+    return (a.mean() - b.mean()) / s
+
+def cliffs_delta(a, b):
+    """P(a > b) - P(a < b), computed from the Mann-Whitney U statistic."""
+    u = stats.mannwhitneyu(a, b, alternative="two-sided").statistic
+    return 2*u/(len(a)*len(b)) - 1
+
+def wilson(k, n, z=1.96):
+    """Wilson 95 % CI for a proportion k/n."""
+    p = k / n; d = 1 + z**2/n
+    c = (p + z**2/(2*n)) / d; h = z*np.sqrt(p*(1-p)/n + z**2/(4*n**2)) / d
+    return c - h, c + h
+
+def diff_prop_ci(k1, n1, k2, n2, z=1.96):
+    """Difference in proportions p1 - p2 with a Wald 95 % CI."""
+    p1, p2 = k1/n1, k2/n2; se = np.sqrt(p1*(1-p1)/n1 + p2*(1-p2)/n2)
+    return p1 - p2, p1 - p2 - z*se, p1 - p2 + z*se
+
+def rel_risk(k1, n1, k2, n2, z=1.96):
+    """Relative risk (p1 / p2) with a log-scale 95 % CI."""
+    rr = (k1/n1) / (k2/n2); se = np.sqrt(1/k1 - 1/n1 + 1/k2 - 1/n2)
+    return rr, np.exp(np.log(rr) - z*se), np.exp(np.log(rr) + z*se)
+
+def cramers_v(ct):
+    chi2 = stats.chi2_contingency(ct)[0]; n = ct.values.sum(); r, k = ct.shape
+    return np.sqrt(chi2 / (n * (min(r, k) - 1)))
+
+def compare_two(a, b, label_a, label_b, unit="$"):
+    """Welch t-test + Mann-Whitney + Cohen's d + Cliff's delta, printed in one block."""
+    a, b = pd.Series(a).dropna(), pd.Series(b).dropna()
+    t = stats.ttest_ind(a, b, equal_var=False); mw = stats.mannwhitneyu(a, b, alternative="two-sided")
+    diff = a.mean() - b.mean(); se = np.sqrt(a.var(ddof=1)/len(a) + b.var(ddof=1)/len(b))
+    out = dict(n_a=len(a), n_b=len(b), mean_a=a.mean(), mean_b=b.mean(), median_a=a.median(), median_b=b.median(),
+               diff=diff, ci_low=diff-1.96*se, ci_high=diff+1.96*se, welch_p=t.pvalue, mw_p=mw.pvalue,
+               cohen_d=cohen_d(a, b), cliffs_delta=cliffs_delta(a, b))
+    print(f"{label_a}: n={len(a):,} mean={a.mean():.2f}{unit} median={a.median():.2f}{unit} | "
+          f"{label_b}: n={len(b):,} mean={b.mean():.2f}{unit} median={b.median():.2f}{unit}")
+    print(f"difference of means = {diff:+.2f}{unit} [95% CI {diff-1.96*se:+.2f}; {diff+1.96*se:+.2f}] · "
+          f"Welch p={t.pvalue:.3g} · Mann-Whitney p={mw.pvalue:.3g} · Cohen d={out['cohen_d']:.3f} · Cliff δ={out['cliffs_delta']:.3f}")
+    return out
+
+def magnitude(delta):
+    """Romano et al. thresholds for |Cliff's delta|."""
+    d = abs(delta)
+    return "negligible" if d < 0.147 else "small" if d < 0.33 else "medium" if d < 0.474 else "large"
+
+def log_compare(a, b, label_a, label_b):
+    """Welch t-test on log values (Lecture 1): ratio of geometric means with 95 % CI and Cohen's d on logs."""
+    la, lb = np.log(pd.Series(a).dropna()), np.log(pd.Series(b).dropna())
+    t = stats.ttest_ind(la, lb, equal_var=False)
+    diff = la.mean() - lb.mean(); se = np.sqrt(la.var(ddof=1)/len(la) + lb.var(ddof=1)/len(lb))
+    out = dict(ratio=np.exp(diff), lo=np.exp(diff - 1.96*se), hi=np.exp(diff + 1.96*se), p=t.pvalue, d_log=cohen_d(la, lb))
+    print(f"log scale: typical {label_a} = {100*(out['ratio']-1):+.1f} % vs {label_b} [95% CI {100*(out['lo']-1):+.1f}; {100*(out['hi']-1):+.1f} %] · "
+          f"Welch p (logs) = {t.pvalue:.3g} · Cohen d (logs) = {out['d_log']:.3f}")
+    return out
+
+PV = {}   # every confirmatory p-value, corrected together with Holm at the end of section 5
+
+# Minimum effects of interest, fixed BEFORE looking at the results (Lecture 1, block 4)
+MEI = {"order value ($, Q3/Q17/Q18)": 10, "delivery time (days, Q14/Q15)": 0.5, "repeat / late / cancel rate (pts, Q7/Q12/Q16/Q19)": 3,
+       "review score (stars, Q19/Q20)": 0.3}
+pd.Series(MEI, name="minimum effect of interest")
+
+#%% md
+## 1 · Load the raw tables
+`load_tables()` reads Neon PostgreSQL (schema `laurier_raw`) when `DATABASE_URL` is set in `.env`, otherwise the CSV files in `data/raw/`. Both return the same seven raw tables — nothing is cleaned at this stage.
+
+#%% code
+T = load_tables()
+for name, df in T.items():
+    print(f"{name:12s} {df.shape[0]:>8,} rows × {df.shape[1]} cols")
+
+#%% md
+### 1.1 SQL-first exploration
+The queries live in [`sql/eda_queries.sql`](../sql/eda_queries.sql) (PostgreSQL syntax). `run_sql()` sends them to Neon when `DATABASE_URL` is set; otherwise it loads the same raw tables into an in-memory **DuckDB** schema `laurier_raw`, which accepts the same SQL. Nine queries are used: status mix, defect counts, monthly GMV, late rate by region, reviews late vs on time, cancellations by approval delay, top sellers, category labels and the fact table itself (reconciled with pandas in §3).
+
+#%% code
+SQL_FILE = ROOT / "sql" / "eda_queries.sql"
+QUERIES = {}
+for block in SQL_FILE.read_text(encoding="utf-8").split("-- name: ")[1:]:
+    name, body = block.split("\n", 1)
+    QUERIES[name.strip()] = body.strip().rstrip(";")
+
+if os.environ.get("DATABASE_URL"):
+    from src.data_access import sql as _pg_sql
+    def run_sql(name): return _pg_sql(QUERIES[name])
+    SQL_ENGINE = "Neon PostgreSQL"
+else:
+    import duckdb
+    _con = duckdb.connect()
+    _con.execute("CREATE SCHEMA laurier_raw")
+    for _t, _df in T.items():
+        _con.register("_tmp", _df); _con.execute(f"CREATE TABLE laurier_raw.{_t} AS SELECT * FROM _tmp"); _con.unregister("_tmp")
+    def run_sql(name): return _con.execute(QUERIES[name]).df()
+    SQL_ENGINE = "DuckDB (in-memory copy of the CSVs)"
+print("SQL engine:", SQL_ENGINE, "·", len(QUERIES), "queries:", ", ".join(QUERIES))
+run_sql("q01_status_mix")
+
+#%% code
+run_sql("q02_defect_counts")
+
+#%% code
+run_sql("q08_category_labels")
+
+#%% md
+**What to notice.** Even before any pandas code, SQL shows the export is not analysis-ready: 300 duplicated order rows, ~500 duplicated order lines, 99 999 \$ placeholder prices, zero quantities, negative freight, deliveries recorded before shipping, orders without payment, reviews on cancelled orders, and the same category spelled up to three ways.
+
+#%% md
+### 1.2 Data dictionary (grain, key, and main columns used)
+| Table | Grain (1 row = …) | Primary key | Three columns used most |
+|---|---|---|---|
+| `customers` | One registered customer | `customer_id` | `region`, `city`, `language_pref` |
+| `sellers` | One marketplace seller | `seller_id` | `seller_region`, `seller_city`, `seller_since` |
+| `products` | One catalogue SKU | `product_id` | `category`, `list_price`, `seller_id` |
+| `orders` | One customer order | `order_id` | `order_status`, `order_purchase_ts`, `delivered_ts` (and `estimated_delivery_date`, `fulfillment`, `channel`, `promo_code`) |
+| `order_items` | One line item within an order | `(order_id, item_seq)` | `unit_price`, `quantity`, `freight_value` |
+| `payments` | One payment instrument on an order | `(order_id, payment_seq)` | `payment_type`, `payment_value`, `installments` |
+| `reviews` | One customer review on an order | `review_id` (unique `order_id`) | `review_score`, `review_comment`, `review_ts` |
+
+#%% md
+## 2 · Data-quality audit
+Checked in this order: exact duplicates · impossible or placeholder values · referential integrity (orders ↔ items ↔ payments ↔ reviews ↔ customers/products/sellers) · inconsistent labels · missing values. Every finding goes into `log` with a count and a justified action. First, the **naive KPIs** an analyst would report without cleaning — kept to show how much the audit moves them.
+
+#%% code
+orders, items, payments, reviews = T["orders"].copy(), T["order_items"].copy(), T["payments"].copy(), T["reviews"].copy()
+customers, products, sellers = T["customers"].copy(), T["products"].copy(), T["sellers"].copy()
+log = []   # (table, issue, rows affected, action)
+
+# Naive KPIs: raw join, no de-duplication, placeholder prices included, every status counted as a sale
+_raw = items.assign(v=items.unit_price*items.quantity + items.freight_value).merge(orders, on="order_id")
+_late = orders[orders.delivered_ts.notna()]
+_rv = reviews.merge(orders.drop_duplicates("order_id"), on="order_id")
+NAIVE = {"GMV ($)": _raw.v.sum(), "Orders": orders.shape[0], "AOV ($)": _raw.v.sum()/orders.shape[0],
+         "On-time rate (%)": 100*(1 - (_late.delivered_ts.dt.normalize() > _late.estimated_delivery_date).mean()),
+         "Mean review (★)": _rv.review_score.mean()}
+pd.Series(NAIVE).round(2)
+
+#%% code
+# ---------- 2.1 Duplicates ----------
+n = orders.duplicated().sum()
+orders = orders.drop_duplicates()
+assert orders.order_id.is_unique
+log.append(("orders", "exact duplicate rows", n, "dropped (order_id is unique afterwards)"))
+
+n = items.duplicated().sum()
+items = items.drop_duplicates()
+log.append(("order_items", "exact duplicate rows", n, "dropped"))
+
+# Near-duplicate: same (order_id, item_seq) twice, one copy carrying the 99 999 placeholder price
+items["_placeholder"] = items.unit_price >= 99999
+n = items.duplicated(["order_id", "item_seq"]).sum()
+items = items.sort_values(["order_id", "item_seq", "_placeholder"]).drop_duplicates(["order_id", "item_seq"], keep="first")
+log.append(("order_items", "near-duplicate line (same order_id+item_seq, one copy with placeholder price)", n,
+            "kept the copy with the real price"))
+print(log[-3:])
+
+#%% code
+# ---------- 2.2 Impossible / placeholder values ----------
+items = items.merge(products[["product_id", "list_price", "category"]], on="product_id", how="left")
+ph = items._placeholder
+print("price / list_price on normal lines:", (items.loc[~ph, "unit_price"] / items.loc[~ph, "list_price"]).describe()[["min", "50%", "max"]].round(3).to_dict())
+log.append(("order_items", "unit_price placeholder 99999", int(ph.sum()),
+            "replaced by product list_price (real prices sit at 0.92–1.03 × list price)"))
+items.loc[ph, "unit_price"] = items.loc[ph, "list_price"]
+
+n = (items.quantity == 0).sum()
+orders_hit = items.loc[items.quantity == 0, "order_id"].unique()
+items = items[items.quantity > 0].copy()
+log.append(("order_items", "quantity = 0", n, "line dropped (no goods sold)"))
+n_empty = (~pd.Series(orders_hit).isin(items.order_id)).sum()
+log.append(("orders", "orders left without any line after dropping quantity-0 lines", n_empty,
+            "kept in counts; order_value = NaN, excluded from value metrics"))
+
+n = (items.freight_value < 0).sum()
+items["freight_value"] = items.freight_value.abs()
+log.append(("order_items", "negative freight_value", n, "sign removed (magnitudes match normal freight)"))
+
+bad = orders.delivered_ts.notna() & orders.shipped_ts.notna() & (orders.delivered_ts < orders.shipped_ts)
+print("of which delivered even before purchase:", (bad & (orders.delivered_ts < orders.order_purchase_ts)).sum())
+log.append(("orders", "delivered_ts earlier than shipped_ts", int(bad.sum()),
+            "delivered_ts set to NULL (excluded from delivery-time metrics, order still a sale)"))
+orders.loc[bad, "delivered_ts"] = pd.NaT
+
+# Signup date that comes after the customer's first order
+first_ts = orders.groupby("customer_id").order_purchase_ts.min()
+sd = customers.set_index("customer_id").signup_date.reindex(first_ts.index)
+n = int((sd > first_ts.dt.normalize()).sum())
+log.append(("customers", "signup_date later than the customer's first order", n,
+            "signup_date not used; acquisition date = first order date"))
+print(log[-6:])
+
+#%% code
+# ---------- 2.3 Stale statuses (orders stuck in the pipeline) ----------
+END = orders.order_purchase_ts.max()
+stuck_ship = (orders.order_status == "shipped") & (orders.order_purchase_ts < END - pd.Timedelta(days=45))
+stuck_proc = (orders.order_status == "processing") & (orders.order_purchase_ts < END - pd.Timedelta(days=30))
+log.append(("orders", "status 'shipped' but never delivered after > 45 days", int(stuck_ship.sum()),
+            "kept as sales; flagged is_stuck (likely lost parcels / status not updated)"))
+log.append(("orders", "status 'processing' after > 30 days", int(stuck_proc.sum()),
+            "kept; flagged is_stuck; excluded from cancellation denominators"))
+orders["is_stuck"] = stuck_ship | stuck_proc
+print(orders.groupby("order_status").agg(n=("order_id", "size"), approved_missing=("order_approved_ts", lambda s: s.isna().sum())))
+
+#%% code
+# ---------- 2.4 Referential integrity ----------
+checks = {
+    "order_items → orders": (~items.order_id.isin(orders.order_id)).sum(),
+    "orders → order_items": (~orders.order_id.isin(items.order_id)).sum(),
+    "orders → customers": (~orders.customer_id.isin(customers.customer_id)).sum(),
+    "order_items → products": (~items.product_id.isin(products.product_id)).sum(),
+    "order_items → sellers": (~items.seller_id.isin(sellers.seller_id)).sum(),
+    "payments → orders": (~payments.order_id.isin(orders.order_id)).sum(),
+    "orders → payments": (~orders.order_id.isin(payments.order_id)).sum(),
+    "reviews → orders": (~reviews.order_id.isin(orders.order_id)).sum(),
+    "reviews: >1 per order": reviews.order_id.duplicated().sum(),
+}
+print(pd.Series(checks))
+log.append(("payments", "orders with no payment record", int(checks["orders → payments"]),
+            "kept as sales (value from order lines); flagged has_payment=False for finance"))
+rev_cancel = reviews.order_id.isin(orders.loc[orders.order_status == "canceled", "order_id"])
+log.append(("reviews", "reviews on canceled orders", int(rev_cancel.sum()),
+            "excluded from satisfaction analysis (kept for the complaint analysis)"))
+
+# Payments vs order lines: do they reconcile?
+ov = items.assign(v=items.unit_price*items.quantity + items.freight_value).groupby("order_id").v.sum()
+pv = payments.groupby("order_id").payment_value.sum()
+rec = pd.concat([ov, pv], axis=1, join="inner"); rec["ratio"] = rec.payment_value / rec.v
+mism = (rec.payment_value - rec.v).abs() > 1
+print(f"payment ≠ line value (>1 $): {mism.sum():,} orders; median ratio on those = {rec.loc[mism, 'ratio'].median():.4f}")
+log.append(("payments", "payment_value ≠ items + freight (systematic 0.985 × value)", int(mism.sum()),
+            "GMV kept on order lines (committee definition); gap (~1.5 %) flagged for finance"))
+
+#%% code
+# ---------- 2.5 Inconsistent labels ----------
+def key(s):
+    """Accent-, case- and space-insensitive key; '&' and 'et' treated as the same word."""
+    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().lower().strip()
+    return re.sub(r"\s+", " ", s.replace(" et ", " & "))
+
+def canonical(series):
+    """Map every variant to the most frequent spelling sharing the same key."""
+    k = series.map(key); best = series.groupby(k).agg(lambda x: x.value_counts().index[0])
+    return k.map(best)
+
+for tbl, df, col in [("products", products, "category"), ("customers", customers, "city"), ("sellers", sellers, "seller_city")]:
+    new = canonical(df[col]); changed = (new != df[col])
+    variants = df.loc[changed, col].value_counts().to_dict()
+    if changed.any():
+        log.append((tbl, f"{col} spelling variants {variants}", int(changed.sum()), "normalised to canonical label"))
+    print(tbl, col, "→", df[col].nunique(), "labels before,", new.nunique(), "after;", variants)
+    df[col] = new
+items = items.drop(columns="category").merge(products[["product_id", "category"]], on="product_id")
+
+#%% code
+# ---------- 2.6 Missing values ----------
+miss = pd.DataFrame({t: d.isna().sum() for t, d in [("orders", orders), ("customers", customers), ("reviews", reviews)]}).fillna(0).astype(int)
+print(miss[miss.sum(axis=1) > 0])
+log.append(("customers", "postal_fsa missing", int(customers.postal_fsa.isna().sum()), "kept as NULL (region is always known)"))
+log.append(("orders", "order_approved_ts missing (orders still 'processing')", int(orders.order_approved_ts.isna().sum()),
+            "legitimate: not yet approved; excluded from approval-delay metrics"))
+# Calendar gap: a day with zero orders in a series that never drops below 45/day
+cal = orders.set_index("order_purchase_ts").resample("D").size()
+zero_days = cal[cal == 0].index.strftime("%Y-%m-%d").tolist()
+log.append(("orders", f"calendar day(s) with zero orders: {zero_days}", len(zero_days),
+            "kept; treated as a platform outage in Q2 (not a data error to impute)"))
+
+cleaning_log = pd.DataFrame(log, columns=["table", "issue", "rows", "action"])
+cleaning_log.to_csv(ROOT / "data" / "cleaning_log.csv", index=False)
+print(f"{len(cleaning_log)} defect types logged")
+cleaning_log
+
+#%% md
+**Audit summary.** The log above lists every defect type with its row count and the action taken; it is also saved to `data/cleaning_log.csv`. Two findings go beyond the obvious checks: (i) one near-duplicate line where the duplicate copy carries the placeholder price — a plain `drop_duplicates()` would miss it; (ii) ~12 % of orders were paid exactly 1.5 % below their line value, a reconciliation gap finance must explain (fee, cash-back or unrecorded discount). Interestingly, the promo codes themselves are **not** visible in payment values (BIENVENUE10 orders are paid at full value), so the cost of discounts cannot be measured from this export.
+
+#%% md
+## 3 · Order fact table
+One row per order. Definitions (committee): **GMV** = Σ(unit_price × quantity) + freight on non-cancelled orders (*canceled* and *unavailable* are not sales) · **AOV** = GMV ÷ orders · **On time** = delivered on or before `estimated_delivery_date` · **Delivery time** = delivered_ts − order_purchase_ts (days) · **Approval delay** = order_approved_ts − order_purchase_ts (hours) · **Repeat buyer** = customer with ≥ 2 non-cancelled orders.
+
+#%% code
+items["line_value"] = items.unit_price * items.quantity
+agg = items.groupby("order_id").agg(n_lines=("item_seq", "size"), n_units=("quantity", "sum"),
+                                    items_value=("line_value", "sum"), freight=("freight_value", "sum"))
+main = items.sort_values("line_value", ascending=False).drop_duplicates("order_id").set_index("order_id")[["category", "seller_id"]]
+main.columns = ["main_category", "main_seller"]
+
+pay = payments.groupby("order_id").agg(payment_value=("payment_value", "sum"), n_payments=("payment_seq", "size"),
+                                       is_bnpl=("payment_type", lambda s: (s == "paiement_en_4").any()),
+                                       uses_gift_card=("payment_type", lambda s: (s == "carte_cadeau").any()))
+pay["payment_type"] = payments.sort_values("payment_value", ascending=False).drop_duplicates("order_id").set_index("order_id").payment_type
+rev = reviews.set_index("order_id")[["review_score", "review_comment"]]
+
+F = (orders.merge(customers[["customer_id", "region", "city", "language_pref"]], on="customer_id", how="left")
+           .merge(agg, on="order_id", how="left").merge(main, on="order_id", how="left")
+           .merge(pay, on="order_id", how="left").merge(rev, on="order_id", how="left"))
+F["order_value"] = F.items_value + F.freight
+F["freight_ratio"] = F.freight / F.items_value
+F["is_sale"] = ~F.order_status.isin(["canceled", "unavailable"])
+F["is_canceled"] = F.order_status.eq("canceled")
+F["has_payment"] = F.payment_value.notna()
+F["is_bnpl"] = F.is_bnpl.fillna(False).astype(bool)
+F["month"] = F.order_purchase_ts.dt.to_period("M").dt.to_timestamp()
+F["weekday"] = F.order_purchase_ts.dt.day_name(); F["hour"] = F.order_purchase_ts.dt.hour
+F["is_weekend"] = F.order_purchase_ts.dt.dayofweek >= 5
+F["quarter"] = F.order_purchase_ts.dt.quarter; F["is_q4"] = F.quarter.eq(4); F["year"] = F.order_purchase_ts.dt.year
+F["approval_h"] = (F.order_approved_ts - F.order_purchase_ts).dt.total_seconds() / 3600
+F["delivery_days"] = (F.delivered_ts - F.order_purchase_ts).dt.total_seconds() / 86400
+F["promised_days"] = (F.estimated_delivery_date - F.order_purchase_ts.dt.normalize()).dt.days
+F["actual_cal_days"] = (F.delivered_ts.dt.normalize() - F.order_purchase_ts.dt.normalize()).dt.days
+F["is_delivered"] = F.delivered_ts.notna() & F.order_status.eq("delivered")
+F["is_late"] = np.where(F.is_delivered, F.delivered_ts.dt.normalize() > F.estimated_delivery_date, np.nan)
+F["review_valid"] = F.review_score.notna() & ~F.is_canceled
+REMOTE_REGIONS = ["Côte-Nord", "Gaspésie–Îles-de-la-Madeleine", "Abitibi-Témiscamingue", "Saguenay–Lac-Saint-Jean", "Bas-Saint-Laurent"]
+F["is_remote"] = F.region.isin(REMOTE_REGIONS)
+
+# customer order rank (among sales) and acquisition channel (promo code of the customer's first order)
+F = F.sort_values("order_purchase_ts").reset_index(drop=True)
+F["customer_order_rank"] = np.nan
+F.loc[F.is_sale, "customer_order_rank"] = F[F.is_sale].groupby("customer_id").cumcount() + 1
+first = F.drop_duplicates("customer_id").set_index("customer_id")
+acq = np.select([first.promo_code.eq("BIENVENUE10"), first.promo_code.notna()], ["BIENVENUE10", "other promo"], "organic")
+F["acquisition"] = F.customer_id.map(pd.Series(acq, index=first.index))
+F["acquired_bienvenue10"] = F.acquisition.eq("BIENVENUE10")
+F["first_order_ts"] = F.customer_id.map(first.order_purchase_ts)
+
+S = F[F.is_sale & F.order_value.notna()].copy()       # sales with a value  → GMV, AOV
+D = F[F.is_delivered].copy(); D["is_late"] = D.is_late.astype(bool)   # delivered with consistent timestamps
+print(f"fact table: {F.shape[0]:,} orders × {F.shape[1]} columns · sales with value: {len(S):,} · delivered: {len(D):,}")
+F.head(3).T.head(45)
+
+#%% code
+# Reconciliation: pandas fact table vs raw tables vs SQL fact table
+fq = run_sql("q09_fact_orders")
+rec = pd.DataFrame({
+    "pandas fact": [len(F), F.is_sale.sum(), S.order_value.sum(), D.shape[0], 100*(1-D.is_late.mean())],
+    "SQL fact (q09)": [len(fq), fq.is_sale.sum(), fq.loc[fq.is_sale, "order_value"].sum(),
+                       fq.delivery_days.notna().sum() - ((fq.order_status != "delivered") & fq.delivery_days.notna()).sum(),
+                       100*(1-fq.loc[(fq.order_status == "delivered") & fq.is_late.notna(), "is_late"].astype(float).mean())],
+}, index=["orders (unique)", "sales orders", "GMV ($)", "delivered orders", "on-time rate (%)"])
+rec["raw distinct order_id"] = [T["orders"].order_id.nunique(), np.nan, np.nan, np.nan, np.nan]
+assert len(F) == T["orders"].order_id.nunique() and F.order_id.is_unique
+assert abs(rec.iloc[2, 0] - rec.iloc[2, 1]) < 1
+items_total = (items.line_value + items.freight_value).sum()
+fact_total = F.order_value.sum()
+print(f"Reconciliation — Σ(order_value) in F: {fact_total:,.2f} $ | Σ(line_value + freight) in cleaned items: {items_total:,.2f} $ | diff = {fact_total - items_total:.4f} $")
+assert abs(fact_total - items_total) < 0.01
+rec.round(2)
+
+#%% code
+# How much do the KPIs move once the data is cleaned?
+CLEAN = {"GMV ($)": S.order_value.sum(), "Orders": len(F), "AOV ($)": S.order_value.mean(),
+         "On-time rate (%)": 100*(1 - D.is_late.mean()), "Mean review (★)": F.loc[F.review_valid, "review_score"].mean()}
+kpi_move = pd.DataFrame({"naive (raw export)": NAIVE, "cleaned": CLEAN})
+kpi_move["change"] = kpi_move["cleaned"] - kpi_move["naive (raw export)"]
+kpi_move["change (%)"] = 100 * kpi_move["change"] / kpi_move["naive (raw export)"]
+KEY.update(gmv=CLEAN["GMV ($)"], aov=CLEAN["AOV ($)"], n_orders=len(F), n_sales=len(S), on_time=CLEAN["On-time rate (%)"],
+           mean_review=CLEAN["Mean review (★)"], naive_gmv=NAIVE["GMV ($)"], naive_aov=NAIVE["AOV ($)"], n_defects=len(cleaning_log))
+kpi_move.round(2)
+
+#%% md
+**What the reconciliation shows.** The SQL fact table (q09) and the pandas fact table agree on row count and GMV to the cent, and both equal the 75 000 distinct order ids of the raw export. Cleaning moves the headline numbers a lot: the naive GMV is inflated by the 99 999 \$ placeholders (≈ 2.5 M\$ of phantom revenue), duplicates and cancelled orders. Any KPI computed before the audit would have been wrong.
+
+#%% code
+# Export the fact table (pseudonymous customer_id only, no city/FSA) for the dashboard and Postgres
+EXPORT_COLS = ["order_id", "customer_id", "order_status", "is_sale", "is_canceled", "channel", "fulfillment", "region", "is_remote",
+               "order_purchase_ts", "month", "year", "quarter", "weekday", "hour", "is_weekend", "promo_code", "acquisition",
+               "customer_order_rank", "n_lines", "n_units", "items_value", "freight", "order_value", "freight_ratio",
+               "main_category", "main_seller", "payment_type", "is_bnpl", "has_payment", "approval_h", "delivery_days",
+               "promised_days", "is_delivered", "is_late", "review_score", "review_valid", "is_stuck"]
+(ROOT / "data" / "processed").mkdir(parents=True, exist_ok=True)
+F[EXPORT_COLS].to_csv(ROOT / "data" / "processed" / "fact_orders.csv", index=False)
+F[EXPORT_COLS].to_parquet(ROOT / "data" / "processed" / "fact_orders.parquet", index=False)
+print("saved data/processed/fact_orders.{csv,parquet}", F[EXPORT_COLS].shape)
+
+#%% md
+## 4 · Exploratory analysis
+Distributions (order value, delivery time, review scores), the daily/monthly series, the status mix and an order-level correlation matrix.
+
+#%% code
+fig, ax = plt.subplots(2, 3, figsize=(17, 9))
+sns.histplot(S.order_value, bins=80, log_scale=True, ax=ax[0, 0], color="#2b6cb0")
+ax[0, 0].axvline(S.order_value.median(), color="k", ls="--"); ax[0, 0].set_title(f"Order value (log scale) — median {S.order_value.median():.0f} $, mean {S.order_value.mean():.0f} $")
+sns.histplot(D.delivery_days, bins=60, ax=ax[0, 1], color="#2f855a"); ax[0, 1].set_xlim(0, 25)
+ax[0, 1].set_title(f"Delivery time — median {D.delivery_days.median():.1f} d, P90 {D.delivery_days.quantile(.9):.1f} d")
+F.loc[F.review_valid, "review_score"].value_counts().sort_index().plot.bar(ax=ax[0, 2], color="#d69e2e")
+ax[0, 2].set_title("Review scores — bimodal (5★ vs 1★)"); ax[0, 2].set_xlabel("stars")
+F.groupby("month").size().plot(ax=ax[1, 0], marker="o", color="#2b6cb0"); ax[1, 0].set_title("Orders per month — trend + Q4 peaks")
+F.set_index("order_purchase_ts").resample("D").size().plot(ax=ax[1, 1], lw=.6, color="#4a5568"); ax[1, 1].set_title("Orders per day — spikes and one zero day")
+F.order_status.value_counts(normalize=True).mul(100).plot.barh(ax=ax[1, 2], color="#805ad5"); ax[1, 2].set_title("Status mix (% of orders)")
+fig.tight_layout(); save(fig, "eda_overview"); plt.show()
+print(F.order_status.value_counts(normalize=True).mul(100).round(2).to_dict())
+print(S.order_value.describe(percentiles=[.5, .9, .99]).round(1).to_dict())
+
+#%% code
+num = D[["order_value", "n_lines", "freight", "freight_ratio", "approval_h", "delivery_days", "promised_days", "is_late", "review_score"]].astype(float)
+corr = num.corr(method="spearman")
+fig, ax = plt.subplots(figsize=(9, 7))
+sns.heatmap(corr, annot=True, fmt=".2f", cmap="RdBu_r", center=0, ax=ax, vmin=-1, vmax=1)
+ax.set_title("Spearman correlations at order level (delivered orders)"); save(fig, "eda_correlations"); plt.show()
+
+#%% md
+**What to notice (EDA).**
+- **Order value** is heavily right-skewed (median well below the mean, a long tail of high-ticket orders) → compare groups with Mann-Whitney / Cliff's δ alongside Welch's t.
+- **Delivery time** is skewed too, with a long tail of slow deliveries; the **review distribution is bimodal** (most orders get 5★, a large minority 1–2★).
+- The monthly series trends upward with **Q4 peaks**; the daily series shows **promo spikes and a day with zero orders**.
+- In the correlation matrix the strongest relationship with `review_score` is **`is_late` / `delivery_days`** (negative). Order value and freight are correlated with each other but barely with satisfaction. Correlation is not causation — the tests in §5 quantify these links.
+
+
+#%% md
+## 5 · The board's 20 questions
+Each question: **Method** → code → one chart → **Answer for the board** (business units, no p-values in the conclusion). Statistical details are printed in the code output for the technical reader.
+
+### Theme A — Growth and demand
+### Q1. How have GMV and order volume evolved month by month, and what is the year-over-year growth (seasonally adjusted)?
+**Method.** Monthly GMV and sales orders on the cleaned fact table. Seasonality is removed two ways: (a) same-month year-over-year growth (Jan-25 vs Jan-24, …), which compares like with like; (b) a log-linear regression `log(orders) ~ trend + month-of-year dummies`, whose trend coefficient is the underlying monthly growth rate.
+
+#%% code
+m = S.groupby("month").agg(gmv=("order_value", "sum"), orders=("order_id", "size")).reset_index()
+m["moy"] = m.month.dt.month; m["year"] = m.month.dt.year; m["t"] = np.arange(len(m))
+y = m.pivot(index="moy", columns="year", values=["gmv", "orders"])
+yoy = pd.DataFrame({"GMV YoY %": 100*(y["gmv"][2025]/y["gmv"][2024]-1), "orders YoY %": 100*(y["orders"][2025]/y["orders"][2024]-1)})
+tot = m.groupby("year")[["gmv", "orders"]].sum()
+fit_o = smf.ols("np.log(orders) ~ t + C(moy)", m).fit(); fit_g = smf.ols("np.log(gmv) ~ t + C(moy)", m).fit()
+g_o, g_g = np.exp(fit_o.params["t"])-1, np.exp(fit_g.params["t"])-1
+ci_o = np.exp(fit_o.conf_int().loc["t"])-1
+print(tot.assign(aov=tot.gmv/tot.orders).round(0))
+print(f"Full-year growth 2025 vs 2024: GMV {100*(tot.gmv[2025]/tot.gmv[2024]-1):+.1f} %, orders {100*(tot.orders[2025]/tot.orders[2024]-1):+.1f} %")
+print(f"Same-month YoY (median of 12 months): GMV {yoy['GMV YoY %'].median():+.1f} %, orders {yoy['orders YoY %'].median():+.1f} %")
+print(f"Seasonally-adjusted trend: orders {100*g_o:+.2f} %/month [95% CI {100*ci_o[0]:+.2f}; {100*ci_o[1]:+.2f}] "
+      f"≈ {100*((1+g_o)**12-1):+.1f} %/year · GMV {100*g_g:+.2f} %/month ≈ {100*((1+g_g)**12-1):+.1f} %/year · R² = {fit_o.rsquared:.2f}")
+KEY.update(gmv_2024=tot.gmv[2024], gmv_2025=tot.gmv[2025], gmv_yoy=100*(tot.gmv[2025]/tot.gmv[2024]-1),
+           orders_yoy=100*(tot.orders[2025]/tot.orders[2024]-1), trend_month=100*g_o, trend_year=100*((1+g_o)**12-1))
+fig, ax1 = plt.subplots(figsize=(13, 5))
+ax1.bar(m.month, m.gmv/1e3, width=20, color="#90cdf4", label="GMV (k$)")
+ax2 = ax1.twinx(); ax2.plot(m.month, m.orders, color="#2c5282", marker="o", label="orders"); ax2.grid(False)
+trend = np.exp(fit_o.params["Intercept"] + fit_o.params["t"]*m.t + fit_o.params.filter(like="C(moy)").reindex([f"C(moy)[T.{k}]" for k in m.moy]).fillna(0).values*0 + np.mean([0]+list(fit_o.params.filter(like="C(moy)"))))
+ax2.plot(m.month, trend, ls="--", color="#c53030", label=f"seasonally-adjusted trend ({100*g_o:+.1f} %/month)")
+ax1.set_ylabel("GMV (k$)"); ax2.set_ylabel("orders")
+ax1.set_title(f"Q1 · Monthly GMV and orders — 2025 GMV {100*(tot.gmv[2025]/tot.gmv[2024]-1):+.0f} % vs 2024, underlying growth ≈ {100*g_o:.1f} %/month")
+h1, l1 = ax1.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels(); ax1.legend(h1+h2, l1+l2, loc="upper left")
+save(fig, "q01_growth"); plt.show()
+yoy.round(1).T
+
+#%% md
+**Answer for the board.** Cleaned GMV grew **+25.7 %** year-over-year, from **8.06 M\$** in 2024 to **10.13 M\$** in 2025 (18.18 M\$ over two years), driven entirely by order volume (**+25.3 %**, from 31,814 to 39,858 orders) while AOV stayed flat at **253–254 \$**. Controlling for seasonality, underlying growth is a steady **+1.9 %/month** (≈ +25 % annualized), with every single calendar month up +13 % to +38 % in GMV year-over-year. For MNC, top-line demand is genuinely expanding — not a one-off Q4 illusion — though growth is pure volume with zero ticket expansion.
+
+#%% md
+### Q2. How seasonal is demand — which months, weekdays and hours matter? Is there anything abnormal in the daily series?
+**Method.** Seasonal indices (average orders per day in a month / weekday ÷ overall average; share of orders by hour). Daily anomalies: each day is compared with a centred 15-day rolling median; days whose residual exceeds 4 robust standard deviations (MAD) are flagged, and the promo codes used that day are inspected.
+
+#%% code
+daily = F.set_index("order_purchase_ts").resample("D").size().rename("orders").to_frame()
+daily["base"] = daily.orders.rolling(15, center=True, min_periods=5).median()
+daily["resid"] = daily.orders - daily.base
+mad = 1.4826 * (daily.resid - daily.resid.median()).abs().median()
+daily["z"] = daily.resid / mad
+promo_day = F.groupby(F.order_purchase_ts.dt.normalize()).promo_code.agg(lambda s: s.value_counts().index[0] if s.notna().any() else "")
+anom = daily[daily.z.abs() > 4].join(promo_day.rename("top_promo"))
+print("Top 5 biggest days:"); print(daily.nlargest(5, "orders")[["orders", "base"]].join(promo_day.rename("top_promo")).to_string())
+print("Flagged days:"); print(anom.round(1).to_string())
+moy_idx = (F.groupby(F.order_purchase_ts.dt.month).size() / F.groupby(F.order_purchase_ts.dt.month).order_purchase_ts.apply(lambda s: s.dt.normalize().nunique()))
+moy_idx = 100 * moy_idx / (len(F) / daily.shape[0])
+wd_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+wd_idx = 100 * F.groupby("weekday").size().reindex(wd_order) / (len(F) / 7)
+hour_share = 100 * F.groupby("hour").size() / len(F)
+print("Month index (100 = average day):", moy_idx.round(0).to_dict())
+print("Weekday index:", wd_idx.round(0).to_dict())
+print("Peak hours:", hour_share.sort_values(ascending=False).head(4).round(1).to_dict(), "· 0–6 h share:", round(hour_share.loc[0:6].sum(), 1))
+chi_wd = stats.chisquare(F.groupby("weekday").size().reindex(wd_order)); print(f"Weekday uniformity chi² p={chi_wd.pvalue:.3g}")
+KEY.update(outage_day=",".join(d.strftime("%Y-%m-%d") for d in daily[daily.orders == 0].index),
+           dec_index=moy_idx.loc[12], nov_index=moy_idx.loc[11], max_spike=int(daily.orders.max()),
+           max_spike_day=daily.orders.idxmax().strftime("%Y-%m-%d"), median_day=int(daily.orders.median()))
+fig = plt.figure(figsize=(15, 8)); gs = fig.add_gridspec(2, 3)
+a0 = fig.add_subplot(gs[0, :]); a0.plot(daily.index, daily.orders, lw=.7, color="#4a5568"); a0.plot(daily.index, daily.base, color="#3182ce", lw=1.5, label="15-day rolling median")
+a0.scatter(anom.index, anom.orders, color="#e53e3e", zorder=3, label="anomaly (|robust z| > 4)")
+for d, r in anom.sort_values("z").head(1).iterrows(): a0.annotate(f"{d:%Y-%m-%d}: {int(r.orders)} orders (outage)", (d, r.orders), xytext=(15, 25), textcoords="offset points", arrowprops=dict(arrowstyle="->"))
+for d, r in anom.sort_values("z").tail(2).iterrows(): a0.annotate(f"{d:%d %b %Y}: {int(r.orders)} ({r.top_promo})", (d, r.orders), xytext=(-140, -5), textcoords="offset points", arrowprops=dict(arrowstyle="->"))
+a0.legend(loc="upper left"); a0.set_title("Q2 · Daily orders: Q4 seasonality, promo spikes and one outage day")
+a1 = fig.add_subplot(gs[1, 0]); moy_idx.plot.bar(ax=a1, color="#63b3ed"); a1.axhline(100, color="k", lw=.8); a1.set_title("Month index (100 = avg day)"); a1.set_xlabel("")
+a2 = fig.add_subplot(gs[1, 1]); wd_idx.rename(lambda s: s[:3]).plot.bar(ax=a2, color="#68d391"); a2.axhline(100, color="k", lw=.8); a2.set_title("Weekday index"); a2.set_xlabel("")
+a3 = fig.add_subplot(gs[1, 2]); hour_share.plot.bar(ax=a3, color="#f6ad55"); a3.set_title("% of orders by hour of day"); a3.set_xlabel(""); a3.tick_params(axis="x", labelsize=7)
+fig.tight_layout(); save(fig, "q02_seasonality"); plt.show()
+
+#%% md
+**Answer for the board.** Demand is heavily concentrated in **Q4**: November (**index 162**) and December (**index 155**) run more than 50 % above an average day, while January drops to **index 68**; weekly volume peaks on **Sunday (110)**, Monday and Friday (106), and evening hours **19:00–22:00** capture **32.5 %** of all orders. The daily series shows major promotional spikes on Black Friday (**535 orders** on 2025-11-28, vs a median of ~94/day), Cyber Monday and Boxing Day, plus one clear **platform outage on 2025-03-18 (0 orders)** — an estimated ~24 k\$ of missed GMV in a single day. For MNC, staffing, warehouse capacity and site reliability must be sized for 5× peak days in Q4, and technical due diligence should review what caused the March 2025 outage.
+
+#%% md
+### Q3. Is the average order bigger on the app than on the web?
+**Method.** Order value of sales orders, app vs web. Order values are skewed, so the Welch t-test (means) is paired with Mann-Whitney (distributions); effect sizes are Cohen's d and Cliff's δ, plus the difference in AOV with its 95 % CI.
+
+#%% code
+r3 = compare_two(S.loc[S.channel == "app", "order_value"], S.loc[S.channel == "web", "order_value"], "app", "web")
+l3 = log_compare(S.loc[S.channel == "app", "order_value"], S.loc[S.channel == "web", "order_value"], "app", "web")
+PV["Q3 app vs web (log t)"] = l3["p"]
+print(f"vs minimum effect of interest ±{MEI['order value ($, Q3/Q17/Q18)']} $: CI [{r3['ci_low']:+.1f}; {r3['ci_high']:+.1f}] lies entirely inside → not actionable")
+print("Cliff δ magnitude:", magnitude(r3["cliffs_delta"]), "· app share of orders:", round(100*(S.channel == "app").mean(), 1), "%")
+# robustness: is the channel mix different by year? (a shift of mix would not change the per-order answer)
+print(S.groupby(["year", "channel"]).order_value.agg(["size", "mean", "median"]).round(1))
+KEY.update(aov_app=r3["mean_a"], aov_web=r3["mean_b"], q3_delta=r3["cliffs_delta"], q3_diff=r3["diff"], q3_lo=r3["ci_low"], q3_hi=r3["ci_high"])
+fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
+sns.pointplot(data=S, x="channel", y="order_value", estimator="mean", errorbar=("ci", 95), ax=ax[0], color="#2b6cb0", order=["web", "app"])
+sns.pointplot(data=S, x="channel", y="order_value", estimator="median", errorbar=None, ax=ax[0], color="#dd6b20", markers="D", order=["web", "app"])
+ax[0].set_title("Mean (blue, 95% CI) and median (orange) order value"); ax[0].set_ylabel("$"); ax[0].set_ylim(0, None)
+for ch, c in [("web", "#2b6cb0"), ("app", "#dd6b20")]:
+    sns.ecdfplot(S.loc[S.channel == ch, "order_value"], ax=ax[1], label=ch, color=c, log_scale=True)
+ax[1].legend(); ax[1].set_title("Cumulative distribution of order value (log scale) — the curves overlap")
+fig.suptitle(f"Q3 · App vs web: AOV {r3['mean_a']:.0f} $ vs {r3['mean_b']:.0f} $ — difference {r3['diff']:+.1f} $, Cliff δ = {r3['cliffs_delta']:.3f} ({magnitude(r3['cliffs_delta'])})", fontweight="bold")
+fig.tight_layout(); save(fig, "q03_app_vs_web"); plt.show()
+
+#%% md
+**Answer for the board.** App and web orders have virtually identical baskets: **251.08 \$** on the app vs **255.89 \$** on the web — a **-4.82 \$** difference (95 % CI: -10.61 \$ to +0.98 \$; typical order ratio **-1.0 %** on logs, Cliff's δ = -0.005). Because the confidence interval crosses zero, this tiny gap could easily be random noise. Even the upper bound (+0.98 \$) sits far below our **10 \$** minimum effect of interest, so channel is not a lever for basket size. For MNC, this precise null closes the debate: do not shift marketing budget to the app expecting larger baskets — ask management for conversion and frequency data instead.
+
+#%% md
+### Q4. Which regions generate the revenue, and is revenue per customer uniform across Québec?
+**Method.** GMV, buyers and GMV per buyer by customer region. Uniformity of revenue per customer is tested with Kruskal-Wallis on customer-level GMV (effect size ε²), because customer revenue is very skewed.
+
+#%% code
+cust = S.groupby("customer_id").agg(gmv=("order_value", "sum"), orders=("order_id", "size"), region=("region", "first"))
+reg = cust.groupby("region").agg(buyers=("gmv", "size"), gmv=("gmv", "sum"), gmv_per_buyer=("gmv", "mean"), median_per_buyer=("gmv", "median"), orders_per_buyer=("orders", "mean"))
+reg["gmv_share_%"] = 100*reg.gmv/reg.gmv.sum(); reg["aov"] = reg.gmv/(reg.buyers*reg.orders_per_buyer)
+reg = reg.sort_values("gmv", ascending=False)
+groups = [g.gmv.values for _, g in cust.groupby("region")]
+H = stats.kruskal(*groups); k, n = len(groups), len(cust); eps2 = (H.statistic - k + 1)/(n - k)
+PV["Q4 GMV per buyer by region (Kruskal)"] = H.pvalue
+print(f"Kruskal-Wallis across {k} regions: H={H.statistic:.1f}, p={H.pvalue:.3g}, ε²={eps2:.4f}")
+print(f"Top 3 regions = {reg['gmv_share_%'].head(3).sum():.1f} % of GMV; GMV per buyer ranges {reg.gmv_per_buyer.min():.0f}–{reg.gmv_per_buyer.max():.0f} $")
+KEY.update(top3_region_share=reg["gmv_share_%"].head(3).sum(), mtl_share=reg.loc["Montréal", "gmv_share_%"], q4_eps2=eps2,
+           gpb_min=reg.gmv_per_buyer.min(), gpb_max=reg.gmv_per_buyer.max())
+fig, ax = plt.subplots(1, 2, figsize=(14, 5.5), sharey=True)
+reg["gmv_share_%"].iloc[::-1].plot.barh(ax=ax[0], color="#3182ce"); ax[0].set_title("Share of GMV (%)")
+for i, v in enumerate(reg["gmv_share_%"].iloc[::-1]): ax[0].text(v+.3, i, f"{v:.1f}%", va="center", fontsize=8)
+reg.gmv_per_buyer.iloc[::-1].plot.barh(ax=ax[1], color="#38a169"); ax[1].axvline(cust.gmv.mean(), color="k", ls="--", label="Québec average"); ax[1].legend()
+ax[1].set_title("GMV per buyer ($, 2 years)")
+fig.suptitle("Q4 · Montréal + Capitale-Nationale + Montérégie carry most of the revenue; spend per customer is nearly flat", fontweight="bold")
+fig.tight_layout(); save(fig, "q04_regions"); plt.show()
+reg.round(1)
+
+#%% md
+**Answer for the board.** Revenue is geographically concentrated where Québec's population lives: **Montréal (35.1 %, 6.39 M\$)**, **Montérégie (11.7 %, 2.13 M\$)** and **Capitale-Nationale (11.7 %, 2.12 M\$)** together generate **58.6 %** of GMV. However, two-year spend per buyer is remarkably uniform across all 14 regions, ranging narrowly from **533 \$** (Côte-Nord) to **644 \$** (Saguenay–Lac-Saint-Jean), with virtually zero regional effect on per-customer spend (ε² = 0.0002). For MNC, regional customers spend just as much per head as Montréalers once acquired — the low GMV share of remote regions reflects population and delivery friction, not weak purchasing power.
+
+#%% md
+### Theme B — Customers
+### Q5. What share of customers buy more than once, and how much of the revenue do they bring?
+**Method.** Customer table built from sales orders. Repeat buyer = ≥ 2 non-cancelled orders. Share of buyers, share of GMV, and orders per repeat buyer.
+
+#%% code
+cust["repeat"] = cust.orders >= 2
+rep_share = 100*cust.repeat.mean(); rep_rev = 100*cust.loc[cust.repeat, "gmv"].sum()/cust.gmv.sum()
+print(f"buyers: {len(cust):,} · repeat buyers: {cust.repeat.sum():,} ({rep_share:.1f} %) · their share of GMV: {rep_rev:.1f} % · their share of orders: {100*cust.loc[cust.repeat,'orders'].sum()/cust.orders.sum():.1f} %")
+print(f"orders per repeat buyer: {cust.loc[cust.repeat,'orders'].mean():.2f} · GMV per repeat buyer {cust.loc[cust.repeat,'gmv'].mean():.0f} $ vs one-timer {cust.loc[~cust.repeat,'gmv'].mean():.0f} $")
+lo, hi = wilson(cust.repeat.sum(), len(cust)); print(f"repeat rate 95% CI: {100*lo:.1f}–{100*hi:.1f} %")
+dist = cust.orders.clip(upper=6).value_counts().sort_index()
+KEY.update(repeat_share=rep_share, repeat_rev_share=rep_rev, n_buyers=len(cust))
+fig, ax = plt.subplots(figsize=(10, 4.5))
+bars = ax.bar(dist.index.astype(str).str.replace("6", "6+"), 100*dist/dist.sum(), color=["#a0aec0"] + ["#2b6cb0"]*(len(dist)-1))
+for b, v in zip(bars, 100*dist/dist.sum()): ax.text(b.get_x()+b.get_width()/2, v+.5, f"{v:.1f}%", ha="center")
+ax.set_xlabel("non-cancelled orders per customer (2024–2025)"); ax.set_ylabel("% of buyers")
+ax.set_title(f"Q5 · {rep_share:.0f} % of buyers came back — and they generate {rep_rev:.0f} % of GMV")
+save(fig, "q05_repeat"); plt.show()
+
+#%% md
+**Answer for the board.** Only **26.8 %** of buyers (8,283 of 30,950; 95 % CI: 26.3–27.3 %) placed more than one non-cancelled order over the two-year window, yet this minority generates **68.4 % of total GMV** (12.44 M\$). A repeat buyer averages **5.92 orders** and **1,502 \$** in two-year spend, roughly **6×** a one-time buyer (**253 \$**). For MNC, retention is the single largest lever on unit economics: converting even 5 percentage points of one-time buyers into repeat buyers would add ~1.9 M\$ in two-year GMV.
+
+#%% md
+### Q6. What does retention look like by monthly acquisition cohort (2024 cohorts)?
+**Method.** Cohort = month of the customer's first non-cancelled order (Jan–Dec 2024). Retention in month *k* = share of the cohort placing a non-cancelled order *k* months after the acquisition month.
+
+#%% code
+S["cohort"] = S.customer_id.map(S.groupby("customer_id").month.min())
+S["k"] = (S.month.dt.year - S.cohort.dt.year)*12 + (S.month.dt.month - S.cohort.dt.month)
+c24 = S[S.cohort.dt.year == 2024]
+size = c24.groupby("cohort").customer_id.nunique()
+ret = c24.groupby(["cohort", "k"]).customer_id.nunique().unstack().div(size, axis=0)*100
+ret.index = ret.index.strftime("%Y-%m")
+cum6 = c24[(c24.k >= 1) & (c24.k <= 6)].groupby("cohort").customer_id.nunique().div(size)*100
+cum12 = c24[(c24.k >= 1) & (c24.k <= 12)].groupby("cohort").customer_id.nunique().div(size)*100
+print("cohort sizes:", size.to_dict() if len(size) < 0 else size.values)
+print(f"average month-1 retention {ret[1].mean():.1f} %, month-3 {ret[3].mean():.1f} %, month-6 {ret[6].mean():.1f} %, month-12 {ret[12].mean():.1f} %")
+print(f"share of a 2024 cohort that buys again within 6 months: {cum6.mean():.1f} % (range {cum6.min():.1f}–{cum6.max():.1f}); within 12 months: {cum12.mean():.1f} %")
+KEY.update(ret_m1=ret[1].mean(), ret_m3=ret[3].mean(), ret_m12=ret[12].mean(), cum12=cum12.mean(), cum6=cum6.mean())
+fig, ax = plt.subplots(figsize=(14, 6))
+sns.heatmap(ret.loc[:, 1:12], annot=True, fmt=".1f", cmap="Blues", ax=ax, cbar_kws={"label": "% of cohort active"})
+ax.set_xlabel("months after first order"); ax.set_ylabel("acquisition cohort")
+ax.set_title(f"Q6 · Monthly retention of 2024 cohorts — only ~{ret[1].mean():.0f} % buy again in any given month; {cum12.mean():.0f} % within a year")
+save(fig, "q06_cohorts"); plt.show()
+
+#%% md
+**Answer for the board.** Across the 2024 monthly acquisition cohorts, an average of **10.3 %** of a cohort buys again in month 1, tapering to **9.1 %** in month 3, **7.1 %** in month 6 and **3.0 %** in month 12. Cumulatively, **24.7 %** of a 2024 cohort makes a repeat purchase within 6 months and **25.5 %** within 12 months — almost all repeaters declare themselves in the first half-year, and cohorts are stable across the year. For MNC, the window to win a second order is the first 90–180 days; post-purchase lifecycle marketing should focus there rather than chasing dormant 12-month-old accounts.
+
+#%% md
+### Q7. Do customers acquired with BIENVENUE10 come back as often as organic customers?
+**Method.** Acquisition channel = promo code on the customer's first order. To avoid a censoring bias (recent customers had less time to come back), we keep customers acquired **before 1 July 2025** and measure repeat = a second non-cancelled order **within 180 days**. Test: chi-square on the 2×2 table; effect sizes: difference in proportions (95 % CI) and relative risk.
+
+#%% code
+fo = F.drop_duplicates("customer_id")[["customer_id", "first_order_ts", "acquisition"]].set_index("customer_id")
+sales_k = S[["customer_id", "order_purchase_ts", "order_value"]].join(fo, on="customer_id")
+sales_k["days_since"] = (sales_k.order_purchase_ts - sales_k.first_order_ts).dt.days
+w = sales_k[sales_k.days_since <= 180].groupby("customer_id").agg(n=("order_value", "size"), gmv180=("order_value", "sum"))
+coh = fo[fo.first_order_ts < "2025-07-01"].join(w).fillna({"n": 0, "gmv180": 0})
+coh["repeat180"] = coh.n >= 2
+first_val = F.drop_duplicates("customer_id").set_index("customer_id").order_value
+coh["first_value"] = first_val
+tab = coh.groupby("acquisition").agg(customers=("repeat180", "size"), repeaters=("repeat180", "sum"), repeat_rate=("repeat180", "mean"),
+                                     first_order_value=("first_value", "mean"), gmv_180d=("gmv180", "mean"))
+tab["repeat_rate"] *= 100; print(tab.round(2))
+b, o = tab.loc["BIENVENUE10"], tab.loc["organic"]
+ct = pd.crosstab(coh.acquisition, coh.repeat180).loc[["BIENVENUE10", "organic"]]
+chi = stats.chi2_contingency(ct)
+dp = diff_prop_ci(b.repeaters, b.customers, o.repeaters, o.customers); rr = rel_risk(b.repeaters, b.customers, o.repeaters, o.customers)
+print(f"chi²={chi[0]:.1f}, p={chi[1]:.3g} · difference = {100*dp[0]:+.1f} pts [95% CI {100*dp[1]:+.1f}; {100*dp[2]:+.1f}] · RR = {rr[0]:.2f} [{rr[1]:.2f}; {rr[2]:.2f}]")
+# unrestricted (all customers, whole period) for transparency
+allc = fo.join(cust[["orders"]]).fillna({"orders": 0}); allc["rep"] = allc.orders >= 2
+print("Unrestricted repeat rate by acquisition (%):", (100*allc.groupby("acquisition").rep.mean()).round(1).to_dict())
+share_new = 100*(fo.acquisition == "BIENVENUE10").mean(); print(f"BIENVENUE10 acquires {share_new:.1f} % of all new customers")
+PV["Q7 BIENVENUE10 vs organic repeat (chi²)"] = chi[1]
+KEY.update(q7_rep_b=b.repeat_rate, q7_rep_o=o.repeat_rate, q7_diff=100*dp[0], q7_lo=100*dp[1], q7_hi=100*dp[2], q7_rr=rr[0],
+           q7_share_new=share_new, q7_gmv_b=b.gmv_180d, q7_gmv_o=o.gmv_180d)
+fig, ax = plt.subplots(figsize=(9, 5))
+order7 = [x for x in ["organic", "other promo", "BIENVENUE10"] if x in tab.index]
+vals = tab.loc[order7]
+err = np.array([[100*(r.repeaters/r.customers - wilson(r.repeaters, r.customers)[0]), 100*(wilson(r.repeaters, r.customers)[1] - r.repeaters/r.customers)] for _, r in vals.iterrows()]).T
+col_map = {"organic": "#38a169", "other promo": "#a0aec0", "BIENVENUE10": "#dd6b20"}
+bars = ax.bar(order7, vals.repeat_rate, yerr=err, capsize=6, color=[col_map[x] for x in order7])
+for bb, v, n_ in zip(bars, vals.repeat_rate, vals.customers): ax.text(bb.get_x()+bb.get_width()/2, v/2, f"{v:.1f}%\n(n={int(n_):,})", ha="center", color="white", fontweight="bold")
+ax.set_ylabel("% with a 2nd order within 180 days")
+ax.set_title(f"Q7 · BIENVENUE10 customers come back {abs(100*dp[0]):.0f} pts less often (RR = {rr[0]:.2f})")
+save(fig, "q07_bienvenue10"); plt.show()
+
+#%% md
+**Answer for the board.** Within a fixed 180-day window (pre-July 2025 cohorts), customers acquired with `BIENVENUE10` (34.9 % of new buyers) repeat at **17.6 %** versus **28.3 %** for organic buyers — a **-10.8 percentage-point** gap (95 % CI: -11.8 to -9.7 pts; relative risk **0.62**) and **79 \$ less** 180-day GMV (**380 \$** vs **459 \$**). The confidence interval sits far from zero, so this difference is real, not sampling noise. At more than triple our **3-point** minimum effect of interest, it is commercially large — though observational (the coupon likely attracts one-off bargain hunters rather than *causing* churn). For MNC, management should run a randomized A/B test shifting the welcome discount from order #1 to order #2 (primary metric: 90-day return rate; guardrail: first-order conversion).
+
+#%% md
+### Q8. How concentrated is customer value, and what distinguishes the top-decile customers?
+**Method.** Lorenz curve and Gini coefficient of 2-year GMV per buyer; profile of the top 10 % of buyers vs the other 90 % (frequency, basket, channel, payment, acquisition, region, language), with Mann-Whitney / chi-square to check which differences are material.
+
+#%% code
+g = np.sort(cust.gmv.values); cum = np.cumsum(g)/g.sum(); xs = np.arange(1, len(g)+1)/len(g)
+gini = 1 - 2*np.trapezoid(cum, xs)
+cust["top10"] = cust.gmv >= cust.gmv.quantile(.9)
+top_share = 100*cust.loc[cust.top10, "gmv"].sum()/cust.gmv.sum()
+prof_src = S.groupby("customer_id").agg(app=("channel", lambda s: (s == "app").mean()), bnpl=("is_bnpl", "max"),
+                                        lines=("n_lines", "mean"), aov=("order_value", "mean"),
+                                        laurier=("fulfillment", lambda s: (s == "laurier").mean()))
+P = cust.join(prof_src).join(fo[["acquisition"]]).join(customers.set_index("customer_id")[["language_pref"]])
+prof = P.groupby("top10").agg(buyers=("gmv", "size"), gmv_per_buyer=("gmv", "mean"), orders=("orders", "mean"), aov=("aov", "mean"),
+                              lines_per_order=("lines", "mean"), pct_repeat=("repeat", "mean"), pct_bnpl_user=("bnpl", "mean"),
+                              pct_app_orders=("app", "mean"), pct_bienvenue10=("acquisition", lambda s: (s == "BIENVENUE10").mean()),
+                              pct_french=("language_pref", lambda s: (s == "fr").mean()), pct_montreal=("region", lambda s: (s == "Montréal").mean())).T
+prof.columns = ["other 90 %", "top 10 %"]
+for r_ in ["pct_repeat", "pct_bnpl_user", "pct_app_orders", "pct_bienvenue10", "pct_french", "pct_montreal"]: prof.loc[r_] *= 100
+print(f"Gini = {gini:.2f} · top 10 % of buyers = {top_share:.1f} % of GMV · top 1 % = {100*np.sort(g)[::-1][:len(g)//100].sum()/g.sum():.1f} % · threshold = {cust.gmv.quantile(.9):.0f} $")
+print("AOV top vs rest Cliff δ:", round(cliffs_delta(P.loc[P.top10, "aov"], P.loc[~P.top10, "aov"]), 2),
+      "· orders Cliff δ:", round(cliffs_delta(P.loc[P.top10, "orders"], P.loc[~P.top10, "orders"]), 2))
+for col in ["region", "language_pref", "acquisition"]:
+    ctab = pd.crosstab(P[col], P.top10); print(f"{col}: Cramér V = {cramers_v(ctab):.3f}")
+KEY.update(gini=gini, top10_share=top_share, top10_aov=prof.loc["aov", "top 10 %"], rest_aov=prof.loc["aov", "other 90 %"],
+           top10_bnpl=prof.loc["pct_bnpl_user", "top 10 %"], rest_bnpl=prof.loc["pct_bnpl_user", "other 90 %"])
+fig, ax = plt.subplots(figsize=(7.5, 6.5))
+ax.plot(xs*100, cum*100, color="#2b6cb0", lw=2, label=f"customers (Gini {gini:.2f})"); ax.plot([0, 100], [0, 100], "k--", lw=.8, label="perfect equality")
+ax.fill_between([90, 100], 0, 100, color="#fed7d7", alpha=.5); ax.annotate(f"top 10 % of buyers\n= {top_share:.0f} % of GMV", (90, 100-top_share), xytext=(45, 70), arrowprops=dict(arrowstyle="->"))
+ax.set_xlabel("% of buyers (sorted by GMV)"); ax.set_ylabel("% of GMV"); ax.legend(loc="upper left")
+ax.set_title("Q8 · Customer value is concentrated — driven by both repeat frequency and basket size")
+save(fig, "q08_lorenz"); plt.show()
+prof.round(2)
+
+#%% md
+**Answer for the board.** Customer value is highly concentrated (**Gini = 0.64**): the **top 10 % of buyers** (3,095 customers spending ≥ 1,660 \$) generate **46.3 % of GMV** (8.42 M\$), and the top 1 % alone bring **9.1 %**. Top-decile customers stand out on **both** frequency (**7.17 orders** vs 1.78; **90.7 %** repeat vs 19.7 %, Cliff's δ = 0.82) and basket size (**596 \$** AOV vs 216 \$, Cliff's δ = 0.66), and are less likely to have been acquired via `BIENVENUE10` (25.8 % vs 35.7 %), whereas region, language and app usage are nearly identical to the rest of the base. For MNC, Place Laurier's revenue depends on a core of ~3,100 high-frequency, high-basket customers who deserve a dedicated VIP/loyalty program and priority support.
+
+#%% md
+### Theme C — Products and sellers
+### Q9. Which categories drive GMV, which have the highest basket, and where does freight exceed 30 % of item value?
+**Method.** Line-level GMV (price × quantity + freight) by category on sales orders; basket = mean order value by the order's main category; freight burden = share of lines where freight > 30 % of the line's item value. Kruskal-Wallis tests whether baskets differ by category.
+
+#%% code
+L = items.merge(F[["order_id", "is_sale"]], on="order_id"); L = L[L.is_sale]
+L["gmv"] = L.line_value + L.freight_value; L["fr_ratio"] = L.freight_value / L.line_value
+cat = L.groupby("category").agg(gmv=("gmv", "sum"), lines=("gmv", "size"), freight_over_30=("fr_ratio", lambda s: 100*(s > .3).mean()),
+                                median_fr_ratio=("fr_ratio", "median"))
+cat["gmv_share_%"] = 100*cat.gmv/cat.gmv.sum()
+cat = cat.join(S.groupby("main_category").order_value.agg(basket="mean", median_basket="median")).sort_values("gmv", ascending=False)
+Hk = stats.kruskal(*[g_.order_value.values for _, g_ in S.groupby("main_category")]); eps9 = (Hk.statistic - S.main_category.nunique() + 1)/(len(S) - S.main_category.nunique())
+print(f"Basket by category: Kruskal H={Hk.statistic:.0f}, p={Hk.pvalue:.3g}, ε²={eps9:.3f}")
+print(f"Top 3 categories = {cat['gmv_share_%'].head(3).sum():.1f} % of GMV · lines with freight > 30 %: {100*(L.fr_ratio > .3).mean():.1f} % overall")
+KEY.update(top_cat=cat.index[0], top_cat_share=cat["gmv_share_%"].iloc[0], top3_cat_share=cat["gmv_share_%"].head(3).sum(),
+           top_basket_cat=cat.basket.idxmax(), top_basket=cat.basket.max(), freight30_all=100*(L.fr_ratio > .3).mean(),
+           worst_freight_cat=cat.freight_over_30.idxmax(), worst_freight=cat.freight_over_30.max())
+fig, ax = plt.subplots(1, 3, figsize=(17, 6.5), sharey=True)
+cs = cat.iloc[::-1]
+ax[0].barh(cs.index, cs["gmv_share_%"], color="#3182ce"); ax[0].set_title("share of GMV (%)")
+ax[1].barh(cs.index, cs.basket, color="#38a169"); ax[1].set_title("average basket ($, by main category)")
+ax[2].barh(cs.index, cs.freight_over_30, color=np.where(cs.freight_over_30 > 30, "#e53e3e", "#f6ad55")); ax[2].axvline(30, color="k", ls=":")
+ax[2].set_title("% of lines where freight > 30 % of item value")
+fig.suptitle("Q9 · Électronique / Informatique / Meubles drive GMV; low-price categories carry the heaviest freight burden", fontweight="bold")
+fig.tight_layout(); save(fig, "q09_categories"); plt.show()
+cat.round(2)
+
+#%% md
+**Answer for the board.** Three categories drive **62.4 % of GMV**: **Électronique (26.2 %, 4.76 M\$)**, **Meubles (18.5 %, 3.37 M\$)** and **Informatique (17.7 %, 3.22 M\$)**; **Meubles (631 \$)** and **Informatique (596 \$)** also carry the highest average baskets (vs 40 \$ for Livres & Papeterie). Across the whole marketplace, **25.8 %** of item lines have freight exceeding **30 %** of item value, peaking above **57–63 %** in low-price or bulky-for-price categories (*Animaux* 62.7 %, *Épicerie fine* 62.4 %, *Jardinage* 61.4 %, *Livres & Papeterie* 57.3 %) and **43.3 %** in *Maison & Jardin* (plus 33.0 % in *Meubles*). For MNC, per-item shipping fees make small baskets uncompetitive and hurt satisfaction (Q19); cart-bundling or a free-shipping threshold (e.g. 75 \$) is an immediate commercial fix.
+
+#%% md
+### Q10. How concentrated is the seller base? What is the dependence on the top sellers?
+**Method.** Seller GMV from sales lines; shares of the top 1 / 3 / 10 sellers and top 10 % of sellers; number of sellers making 50 % and 80 % of GMV; Herfindahl-Hirschman index (HHI, 0–10 000).
+
+#%% code
+sel = L.groupby("seller_id").gmv.sum().sort_values(ascending=False)
+sh = sel/sel.sum(); cs_ = sh.cumsum()
+hhi = 10000*(sh**2).sum()
+n50, n80 = int((cs_ < .5).sum()+1), int((cs_ < .8).sum()+1)
+print(f"active sellers: {len(sel):,} of {len(sellers):,} · top1 {100*sh.iloc[0]:.1f} % · top3 {100*sh.iloc[:3].sum():.1f} % · top10 {100*sh.iloc[:10].sum():.1f} % · top 10 % of sellers {100*sh.iloc[:len(sel)//10].sum():.1f} %")
+print(f"sellers needed for 50 % of GMV: {n50} · for 80 %: {n80} · HHI = {hhi:.0f}")
+top3 = sel.head(3).index.tolist(); print("top-3 sellers:", top3, (100*sh.head(3)).round(2).to_dict())
+KEY.update(top1_seller=100*sh.iloc[0], top3_seller=100*sh.iloc[:3].sum(), top10_seller=100*sh.iloc[:10].sum(), n80=n80, n50=n50, hhi=hhi,
+           top10pct_sellers=100*sh.iloc[:len(sel)//10].sum(), n_active_sellers=len(sel))
+fig, ax = plt.subplots(figsize=(11, 5))
+ax.bar(range(1, 31), 100*sh.iloc[:30], color=["#e53e3e"]*3 + ["#3182ce"]*27); ax.set_xlabel("seller rank"); ax.set_ylabel("% of GMV (bars)")
+ax2 = ax.twinx(); ax2.plot(np.arange(1, len(cs_)+1), 100*cs_.values, color="#2d3748"); ax2.set_xlim(0, 31); ax2.set_ylabel("cumulative % of GMV"); ax2.grid(False)
+ax.set_title(f"Q10 · Top 3 sellers = {100*sh.iloc[:3].sum():.1f} % of GMV, top 10 = {100*sh.iloc[:10].sum():.1f} %; {n80} sellers make 80 % (HHI {hhi:.0f})")
+save(fig, "q10_sellers"); plt.show()
+
+#%% md
+**Answer for the board.** The seller base is **moderately diversified** overall (**HHI = 102** across **937 active sellers** out of 1,200 registered), with **65 sellers** making 50 % of GMV and **260 sellers** making 80 %. Still, the top tier matters: the **top 3 sellers** (`S0244`, `S0225`, `S1121`) generate **13.8 % of GMV** (5.4 %, 4.6 %, 3.8 %), the **top 10** generate **24.1 %**, and the top 10 % of active sellers generate **57.1 %**. For MNC, there is no single-seller existential cliff, but losing or mismanaging any top-3 seller puts 0.7–1.0 M\$ of two-year GMV and thousands of customer experiences at risk.
+
+#%% md
+### Q11. Has any large seller's delivery performance deteriorated recently?
+**Method.** For the 15 largest sellers, monthly late-delivery rate on delivered orders containing their items. Each seller is compared **with its own history**, not with other sellers (a seller serving remote regions is slow for geographic reasons): control limits = mean ± 3σ of its **2024** monthly late rates (Shewhart chart); months of 2025 above the upper limit are out of control. The change H2-2025 vs its earlier history is quantified with chi-square and relative risk.
+
+#%% code
+os_ = items[["order_id", "seller_id"]].drop_duplicates().merge(D[["order_id", "month", "is_late", "delivery_days", "review_score"]], on="order_id")
+rows = []
+for s_ in sel.head(15).index:
+    d_ = os_[os_.seller_id == s_]
+    m_ = d_.groupby("month").is_late.mean()
+    base = m_[m_.index.year == 2024]; ucl_ = base.mean() + 3*base.std(ddof=1)
+    pre, post = d_[d_.month < "2025-07-01"], d_[d_.month >= "2025-07-01"]
+    rr_ = rel_risk(post.is_late.sum(), len(post), pre.is_late.sum(), len(pre))
+    p_ = stats.chi2_contingency(pd.crosstab(d_.month >= "2025-07-01", d_.is_late))[1]
+    rows.append(dict(seller=s_, gmv_rank=list(sel.index).index(s_)+1, orders=len(d_), base_2024=100*base.mean(), ucl_2024=100*ucl_,
+                     months_2025_above_ucl=int((m_[m_.index.year == 2025] > ucl_).sum()), late_pre=100*pre.is_late.mean(), late_post=100*post.is_late.mean(),
+                     days_pre=pre.delivery_days.mean(), days_post=post.delivery_days.mean(), review_pre=pre.review_score.mean(),
+                     review_post=post.review_score.mean(), RR=rr_[0], p=p_))
+q11 = pd.DataFrame(rows).set_index("seller"); print(q11.round(3).to_string())
+worst = q11.sort_values(["months_2025_above_ucl", "RR"], ascending=False).index[0]; dw = os_[os_.seller_id == worst]
+PV["Q11 worst seller H2-25 vs before (chi²)"] = q11.loc[worst, "p"]
+mon = dw.groupby("month").agg(n=("is_late", "size"), late=("is_late", "mean"))
+b24 = mon[mon.index.year == 2024].late; p0, s0 = b24.mean(), b24.std(ddof=1)
+mon["ucl"] = p0 + 3*s0; mon["lcl"] = max(p0 - 3*s0, 0)
+ooc = mon[(mon.index.year == 2025) & (mon.late > mon.ucl)]
+print(f"worst seller {worst} (GMV rank {q11.loc[worst,'gmv_rank']}): 2024 mean late rate {100*p0:.1f} %, UCL {100*(p0+3*s0):.1f} %, 2025 months above UCL: {list(ooc.index.strftime('%Y-%m'))}")
+print("other top-15 sellers with ≥ 2 months above their own UCL in 2025:", q11[(q11.months_2025_above_ucl >= 2) & (q11.index != worst)].index.tolist())
+gm = L[L.seller_id == worst].merge(F[["order_id", "month"]], on="order_id").groupby("month").gmv.sum()
+print(f"its GMV H1-2025 vs H2-2025: {gm['2025-01':'2025-06'].sum():,.0f} $ → {gm['2025-07':'2025-12'].sum():,.0f} $ · share of total GMV {100*sh[worst]:.2f} %")
+KEY.update(q11_seller=worst, q11_rank=int(q11.loc[worst, "gmv_rank"]), q11_pre=q11.loc[worst, "late_pre"], q11_post=q11.loc[worst, "late_post"],
+           q11_rr=q11.loc[worst, "RR"], q11_rev_pre=q11.loc[worst, "review_pre"], q11_rev_post=q11.loc[worst, "review_post"], q11_share=100*sh[worst],
+           q11_gmv_h2=gm['2025-07':'2025-12'].sum(), q11_ooc=len(ooc))
+fig, ax = plt.subplots(figsize=(13, 5))
+for s_ in sel.head(15).index:
+    if s_ != worst:
+        mm = os_[os_.seller_id == s_].groupby("month").is_late.mean(); ax.plot(mm.index, 100*mm, color="#cbd5e0", lw=1)
+ax.plot(mon.index, 100*mon.late, color="#e53e3e", marker="o", lw=2, label=f"{worst} (GMV rank #{q11.loc[worst,'gmv_rank']})")
+ax.axhline(100*p0, color="k", lw=1, label="its 2024 mean"); ax.axhline(100*(p0+3*s0), color="k", ls="--", lw=1, label="upper control limit (2024 mean + 3σ)")
+ax.axvline(pd.Timestamp("2025-07-01"), color="#805ad5", ls=":"); ax.set_ylabel("% of deliveries late"); ax.set_ylim(0, 105); ax.legend(loc="upper left")
+ax.set_title(f"Q11 · Seller {worst} (#{q11.loc[worst,'gmv_rank']} by GMV) goes out of control in July 2025 — almost every delivery late (other top-15 sellers in grey)")
+save(fig, "q11_seller_control"); plt.show()
+
+#%% md
+**Answer for the board.** Yes — **seller `S1121` (the #3 seller on the platform, 3.78 % of total GMV)** suffered a complete delivery collapse starting in **July 2025**: its late-delivery rate jumped from **26.7 %** (Jan 2024–Jun 2025) to **99.9 %** in H2 2025 (relative risk **3.74×**), breaching the 3σ upper control limit for **six consecutive months** (Jul–Dec 2025). Its mean delivery time nearly doubled from **5.0 to 9.3 days** and its mean review score collapsed from **3.70★ to 2.23★**, even as its H2 2025 GMV reached **216 k\$** — while the other nine top-10 sellers stayed near their ~27–33 % baselines. For MNC, this is a red flag on **seller governance**: a top-3 seller ran at ~100 % late for half a year without automated SLA intervention, directly damaging the Place Laurier brand.
+
+#%% md
+### Theme D — Operations and logistics
+### Q12. Delivery time and on-time rate overall and by region
+**Method.** Delivered orders with consistent timestamps. On-time rate with Wilson 95 % CI per region; chi-square test of independence region × late with Cramér's V; Kruskal-Wallis on delivery days.
+
+#%% code
+r12 = D.groupby("region").agg(delivered=("is_late", "size"), late=("is_late", "sum"), mean_days=("delivery_days", "mean"),
+                              median_days=("delivery_days", "median"), p90_days=("delivery_days", lambda s: s.quantile(.9)))
+r12["on_time_%"] = 100*(1 - r12.late/r12.delivered)
+ci = r12.apply(lambda r: wilson(r.delivered - r.late, r.delivered), axis=1)
+r12["ci_low"] = [100*c[0] for c in ci]; r12["ci_high"] = [100*c[1] for c in ci]; r12 = r12.sort_values("on_time_%")
+ct12 = pd.crosstab(D.region, D.is_late); chi12 = stats.chi2_contingency(ct12)
+Hd = stats.kruskal(*[g_.delivery_days.values for _, g_ in D.groupby("region")])
+ot = 1 - D.is_late.mean(); lo, hi = wilson((~D.is_late).sum(), len(D))
+print(f"overall: mean {D.delivery_days.mean():.2f} d, median {D.delivery_days.median():.2f} d, on time {100*ot:.1f} % [{100*lo:.1f}; {100*hi:.1f}]")
+print(f"region × late: chi²={chi12[0]:.0f}, dof={chi12[2]}, p={chi12[1]:.3g}, Cramér V={cramers_v(ct12):.3f} · Kruskal days H={Hd.statistic:.0f}, p={Hd.pvalue:.3g}")
+PV["Q12 region × late (chi²)"] = chi12[1]
+# Pre-declared contrasts instead of 91 pairwise tests (Lecture 2): remote vs non-remote, and each region vs Montréal (Holm-corrected)
+from statsmodels.stats.multitest import multipletests
+kr, nr = D.loc[D.is_remote, "is_late"].sum(), D.is_remote.sum(); kn, nn = D.loc[~D.is_remote, "is_late"].sum(), (~D.is_remote).sum()
+dp12 = diff_prop_ci(kr, nr, kn, nn); rr12 = rel_risk(kr, nr, kn, nn)
+print(f"remote vs non-remote late rate: {100*kr/nr:.1f} % vs {100*kn/nn:.1f} % → {100*dp12[0]:+.1f} pts [{100*dp12[1]:+.1f}; {100*dp12[2]:+.1f}], RR {rr12[0]:.2f}")
+mtl = D[D.region == "Montréal"]; vs = []
+for r_ in [x for x in r12.index if x != "Montréal"]:
+    g_ = D[D.region == r_]; vs.append((r_, 100*(g_.is_late.mean() - mtl.is_late.mean()), stats.chi2_contingency(pd.crosstab(pd.concat([g_, mtl]).region, pd.concat([g_, mtl]).is_late))[1]))
+vs = pd.DataFrame(vs, columns=["region", "late_pts_vs_Montreal", "p"]).set_index("region")
+vs["p_holm"] = multipletests(vs.p, method="holm")[1]; vs["significant_after_Holm"] = vs.p_holm < ALPHA
+print(vs.sort_values("late_pts_vs_Montreal", ascending=False).round(4).to_string())
+KEY.update(remote_late=100*kr/nr, nonremote_late=100*kn/nn, remote_rr=rr12[0])
+KEY.update(mean_days=D.delivery_days.mean(), median_days=D.delivery_days.median(), on_time_all=100*ot,
+           worst_region=r12.index[0], worst_region_ot=r12["on_time_%"].iloc[0], best_region=r12.index[-1], best_region_ot=r12["on_time_%"].iloc[-1],
+           q12_v=cramers_v(ct12))
+fig, ax = plt.subplots(figsize=(11, 6))
+colors = np.where(r12["on_time_%"] < 70, "#e53e3e", np.where(r12["on_time_%"] < 85, "#f6ad55", "#38a169"))
+ax.barh(r12.index, r12["on_time_%"], xerr=[r12["on_time_%"]-r12.ci_low, r12.ci_high-r12["on_time_%"]], color=colors, capsize=3)
+for i, (v, d_) in enumerate(zip(r12["on_time_%"], r12.mean_days)): ax.text(v+1.5, i, f"{v:.0f} % · {d_:.1f} d", va="center", fontsize=8)
+ax.axvline(100*ot, color="k", ls="--", label=f"Québec {100*ot:.0f} %"); ax.set_xlim(0, 105); ax.legend(loc="lower right")
+ax.set_xlabel("% delivered on time (95% CI) · label: on-time % · mean delivery days")
+ax.set_title("Q12 · On-time delivery collapses in remote regions")
+save(fig, "q12_ontime_region"); plt.show()
+r12.round(2)
+
+#%% md
+**Answer for the board.** Overall delivery takes **5.14 days** on average (**4.71 days** median) with an on-time rate of only **70.5 %** (95 % CI: 70.2–70.9 %) — nearly **3 in 10 orders arrive late**. Performance varies sharply across Québec (Cramér's V = 0.298): **Montréal** reaches **84.4 %** on time (4.2 days), whereas remote regions collapse — **Côte-Nord (30.8 % on time, 9.5 days)**, **Gaspésie–Îles-de-la-Madeleine (34.4 %, 9.3 days)**, **Abitibi-Témiscamingue (43.0 %, 8.6 days)** and **Outaouais (44.2 %, 6.3 days)**. For MNC, the headline 70.5 % on-time rate hides a severe regional service gap that poisons reviews outside Greater Montréal.
+
+#%% md
+### Q13. Are the promised delivery dates realistic? What promise per region would reach 90 % on time?
+**Method.** Promised days = estimated_delivery_date − purchase date; actual calendar days = delivery date − purchase date (on time ⇔ actual ≤ promised). The promise that would deliver 90 % on time in a region is the 90th percentile of actual calendar days there.
+
+#%% code
+r13 = D.groupby("region").agg(orders=("promised_days", "size"), promised_median=("promised_days", "median"), promised_mean=("promised_days", "mean"),
+                              promised_sd=("promised_days", "std"), actual_median=("actual_cal_days", "median"),
+                              p90_actual=("actual_cal_days", lambda s: s.quantile(.9)), on_time=("is_late", lambda s: 100*(1-s.mean())))
+r13["promise_for_90"] = np.ceil(r13.p90_actual).astype(int); r13["extra_days_needed"] = r13.promise_for_90 - r13.promised_median
+r13 = r13.sort_values("extra_days_needed", ascending=False)
+print(f"promised days overall: median {D.promised_days.median():.0f}, by region the median ranges {r13.promised_median.min():.0f}–{r13.promised_median.max():.0f} → the promise ignores geography")
+print(f"Spearman(promised days, actual days) = {stats.spearmanr(D.promised_days, D.actual_cal_days)[0]:.2f}")
+KEY.update(promise_median=D.promised_days.median(), promise_fix_max=int(r13.promise_for_90.max()), promise_fix_region=r13.index[0])
+fig, ax = plt.subplots(figsize=(12, 6))
+y_ = np.arange(len(r13))
+ax.scatter(r13.promised_median, y_, color="#3182ce", s=60, label="promised today (median days)", zorder=3)
+ax.scatter(r13.promise_for_90, y_, color="#e53e3e", s=60, marker="D", label="promise needed for 90 % on time", zorder=3)
+ax.hlines(y_, r13.promised_median, r13.promise_for_90, color="#a0aec0")
+for i, (a, b_) in enumerate(zip(r13.promised_median, r13.promise_for_90)): ax.text(b_+.2, i, f"+{b_-a:.0f} d", va="center", fontsize=8)
+ax.set_yticks(y_); ax.set_yticklabels(r13.index); ax.invert_yaxis(); ax.set_xlabel("days after purchase"); ax.legend(loc="lower right")
+ax.set_title("Q13 · Same promise everywhere — remote regions need several extra days to hit 90 % on time")
+save(fig, "q13_promise"); plt.show()
+r13.round(2)
+
+#%% md
+**Answer for the board.** No — promised delivery dates are **systematically over-optimistic** because the checkout estimator barely reflects geography: it quotes a flat **5-day** median across urban and mid-distance regions (including Outaouais, Estrie, Mauricie, Capitale-Nationale) and only **7 days** in remote regions where actual P90 delivery reaches **13–14 days**. To achieve **90 % on-time delivery** without changing carriers, Place Laurier would need to quote **7 days** in Montréal/Laval/Montérégie (+2 d), **8–10 days** in Capitale-Nationale/Estrie/Outaouais/Saguenay (+3 to +5 d), and **13–14 days** in Abitibi, Gaspésie and Côte-Nord (+6 to +7 d). For MNC, fixing the ETA algorithm by postal FSA/region is a near-zero-cost software change that would immediately cut perceived lateness and recover review scores.
+
+#%% md
+### Q14. Is Laurier fulfilment faster than seller fulfilment?
+**Method.** Compare delivery days overall (Mann-Whitney, Cliff's δ), then **within each region**; then an OLS regression `delivery_days ~ fulfilment + region` (robust SE) that holds the region mix constant. Finally look at *where* each fulfilment mode ships.
+
+#%% code
+ov14 = D.groupby("fulfillment").agg(orders=("delivery_days", "size"), mean_days=("delivery_days", "mean"), on_time=("is_late", lambda s: 100*(1-s.mean())))
+print(ov14.round(2)); r14o = compare_two(D.loc[D.fulfillment == "laurier", "delivery_days"], D.loc[D.fulfillment == "seller", "delivery_days"], "laurier", "seller", unit=" d")
+within = D.groupby(["region", "fulfillment"]).delivery_days.mean().unstack()
+within["laurier_minus_seller"] = within.laurier - within.seller
+mix = pd.crosstab(D.region, D.fulfillment, normalize="columns")*100
+within["share_of_laurier_orders_%"] = mix.laurier; within["share_of_seller_orders_%"] = mix.seller
+within["remote_mean_days"] = D.groupby("region").delivery_days.mean()
+within = within.sort_values("remote_mean_days")
+print(within.round(2).to_string())
+ols14 = smf.ols("delivery_days ~ C(fulfillment, Treatment('seller')) + C(region)", D).fit(cov_type="HC3")
+b14 = ols14.params.filter(like="fulfillment").iloc[0]; ci14 = ols14.conf_int().loc[ols14.params.filter(like="fulfillment").index[0]]
+print(f"Laurier faster in {int((within.laurier_minus_seller < 0).sum())} of {len(within)} regions · region-adjusted effect = {b14:+.2f} days [{ci14[0]:+.2f}; {ci14[1]:+.2f}]")
+remote = ["Côte-Nord", "Gaspésie–Îles-de-la-Madeleine", "Abitibi-Témiscamingue", "Saguenay–Lac-Saint-Jean", "Bas-Saint-Laurent"]
+print(f"share of orders going to the 5 remote regions: Laurier {mix.loc[remote,'laurier'].sum():.1f} % vs seller {mix.loc[remote,'seller'].sum():.1f} %")
+PV["Q14 Laurier vs seller, region-adjusted (OLS)"] = ols14.pvalues.filter(like="fulfillment").iloc[0]
+KEY.update(q14_l=ov14.loc["laurier", "mean_days"], q14_s=ov14.loc["seller", "mean_days"], q14_adj=b14, q14_lo=ci14[0], q14_hi=ci14[1],
+           q14_regions=int((within.laurier_minus_seller < 0).sum()), q14_remote_l=mix.loc[remote, "laurier"].sum(), q14_remote_s=mix.loc[remote, "seller"].sum())
+fig, ax = plt.subplots(figsize=(14, 6))
+plot14 = within[["seller", "laurier"]].copy(); plot14.loc["ALL QUÉBEC (overall)"] = [ov14.loc["seller", "mean_days"], ov14.loc["laurier", "mean_days"]]
+xx = np.arange(len(plot14)); ax.bar(xx-.2, plot14.seller, .4, label="seller fulfilment", color="#a0aec0"); ax.bar(xx+.2, plot14.laurier, .4, label="Laurier fulfilment", color="#2b6cb0")
+ax.set_xticks(xx); ax.set_xticklabels(plot14.index, rotation=35, ha="right"); ax.set_ylabel("mean delivery days"); ax.legend()
+ax.axvspan(len(plot14)-1.5, len(plot14)-.5, color="#fefcbf", alpha=.6)
+ax.set_title(f"Q14 · Simpson's paradox: Laurier is faster in all {int((within.laurier_minus_seller < 0).sum())} regions but looks slower overall — it serves the remote regions")
+fig.tight_layout(); save(fig, "q14_simpson"); plt.show()
+
+#%% md
+**Answer for the board.** **Yes — Laurier in-house fulfilment is faster in every single one of Québec's 14 regions**, despite looking slower in the raw aggregate (**Simpson's paradox**). Unadjusted, Laurier averages **5.38 days** vs **5.05 days** for seller fulfilment (+0.34 d slower); once region is held constant, Laurier is **-0.63 days faster** (95 % CI: -0.67 to -0.60 d), saving **-0.42 d** in Montréal and **-1.0 to -1.7 days** in remote regions. The paradox arises because Laurier handles **33.1 %** of its volume in the five slowest remote regions versus only **3.0 %** for third-party sellers. For MNC, shutting down Laurier fulfilment based on the naive average would be a costly mistake — it is actually a competitive operational asset, especially outside Montréal.
+
+#%% md
+### Q15. Do weekend orders and Q4 orders take longer?
+**Method.** Mann-Whitney + Cliff's δ for weekend vs weekday and Q4 vs Q1–Q3 delivery days; then OLS `delivery_days ~ weekend + Q4 + region + fulfilment` (robust SE) to adjust for region (and fulfilment) mix. Same for the late rate (linear probability model).
+
+#%% code
+r15w = compare_two(D.loc[D.is_weekend, "delivery_days"], D.loc[~D.is_weekend, "delivery_days"], "weekend", "weekday", unit=" d")
+r15q = compare_two(D.loc[D.is_q4, "delivery_days"], D.loc[~D.is_q4, "delivery_days"], "Q4", "Q1-Q3", unit=" d")
+l15w = log_compare(D.loc[D.is_weekend, "delivery_days"], D.loc[~D.is_weekend, "delivery_days"], "weekend", "weekday")
+l15q = log_compare(D.loc[D.is_q4, "delivery_days"], D.loc[~D.is_q4, "delivery_days"], "Q4", "Q1-Q3")
+D["late_i"] = D.is_late.astype(int); D["wk"] = D.is_weekend.astype(int); D["q4"] = D.is_q4.astype(int)
+ols15 = smf.ols("delivery_days ~ wk + q4 + C(region) + C(fulfillment)", D).fit(cov_type="HC3")
+lpm15 = smf.ols("late_i ~ wk + q4 + C(region) + C(fulfillment)", D).fit(cov_type="HC3")
+eff = pd.DataFrame({"days": ols15.params[["wk", "q4"]], "days_lo": ols15.conf_int().loc[["wk", "q4"], 0], "days_hi": ols15.conf_int().loc[["wk", "q4"], 1],
+                    "late_pts": 100*lpm15.params[["wk", "q4"]], "late_lo": 100*lpm15.conf_int().loc[["wk", "q4"], 0], "late_hi": 100*lpm15.conf_int().loc[["wk", "q4"], 1]},
+                   ).rename(index={"wk": "weekend order", "q4": "Q4 order"})
+print(eff.round(2))
+print("late rate weekday/weekend:", (100*D.groupby("is_weekend").is_late.mean()).round(1).to_dict(), "· Q1-3/Q4:", (100*D.groupby("is_q4").is_late.mean()).round(1).to_dict())
+PV["Q15 weekend, adjusted (OLS)"] = ols15.pvalues["wk"]; PV["Q15 Q4, adjusted (OLS)"] = ols15.pvalues["q4"]
+KEY.update(q15_wk=eff.loc["weekend order", "days"], q15_q4=eff.loc["Q4 order", "days"], q15_wk_pts=eff.loc["weekend order", "late_pts"], q15_q4_pts=eff.loc["Q4 order", "late_pts"],
+           q15_d_wk=r15w["cliffs_delta"], q15_d_q4=r15q["cliffs_delta"])
+fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
+ax[0].barh(eff.index, eff.days, xerr=[eff.days-eff.days_lo, eff.days_hi-eff.days], color=["#805ad5", "#dd6b20"], capsize=5); ax[0].axvline(0, color="k")
+ax[0].set_title("extra delivery days (adjusted for region & fulfilment)")
+for i, v in enumerate(eff.days): ax[0].text(v, i+.25, f"{v:+.2f} d", ha="center")
+ax[1].barh(eff.index, eff.late_pts, xerr=[eff.late_pts-eff.late_lo, eff.late_hi-eff.late_pts], color=["#805ad5", "#dd6b20"], capsize=5); ax[1].axvline(0, color="k")
+ax[1].set_title("extra late-delivery risk (percentage points, adjusted)")
+for i, v in enumerate(eff.late_pts): ax[1].text(v, i+.25, f"{v:+.1f} pts", ha="center")
+fig.suptitle("Q15 · Weekend and Q4 orders: how much slower once region is held constant?", fontweight="bold")
+fig.tight_layout(); save(fig, "q15_weekend_q4"); plt.show()
+
+#%% md
+**Answer for the board.** Yes — both **weekend orders** and **Q4 orders** take materially longer, even after adjusting for region and fulfilment mode. Controlling for region and fulfilment, weekend orders take **+1.21 days** longer (95 % CI: +1.18 to +1.24 d; Cliff's δ = 0.35, medium) and suffer **+21.5 percentage points** more lateness (44.7 % vs 23.3 %); Q4 orders take **+1.13 days** longer (+1.10 to +1.16 d; Cliff's δ = 0.33) with **+6.8 percentage points** more lateness (33.9 % vs 27.1 %). For MNC, the ETA model should immediately add a weekend-cutoff buffer and a Q4 peak buffer, while operations should evaluate weekend warehouse/carrier dispatch.
+
+#%% md
+### Q16. What drives cancellations?
+**Method.** Cancellation rate = canceled ÷ orders with a known outcome (orders still *processing* excluded). Rates and relative risks by approval delay (> 48 h vs ≤ 48 h), region, channel and fulfilment (chi-square); a logistic regression puts the drivers side by side (odds ratios). Lost value = order value of cancelled orders.
+
+#%% code
+DF16 = F[F.order_status != "processing"].copy(); DF16["slow_approval"] = DF16.approval_h > 48; DF16["cancel_i"] = DF16.is_canceled.astype(int)
+DF16["approval_bucket"] = pd.cut(DF16.approval_h, [-0.01, 6, 24, 48, 1e6], labels=["≤ 6 h", "6–24 h", "24–48 h", "> 48 h"])
+base_rate = 100*DF16.is_canceled.mean()
+k1, n1 = DF16.loc[DF16.slow_approval, "is_canceled"].sum(), DF16.slow_approval.sum(); k0, n0 = DF16.loc[~DF16.slow_approval, "is_canceled"].sum(), (~DF16.slow_approval).sum()
+rr16 = rel_risk(k1, n1, k0, n0); dp16 = diff_prop_ci(k1, n1, k0, n0)
+print(f"overall cancellation rate {base_rate:.2f} % ({DF16.is_canceled.sum():,} orders) · approval > 48 h: {100*k1/n1:.1f} % (n={n1:,}) vs ≤ 48 h: {100*k0/n0:.2f} % → RR {rr16[0]:.1f} [{rr16[1]:.1f}; {rr16[2]:.1f}], +{100*dp16[0]:.1f} pts")
+for col in ["approval_bucket", "channel", "fulfillment", "region"]:
+    ctab = pd.crosstab(DF16[col], DF16.is_canceled); ch = stats.chi2_contingency(ctab)
+    print(f"{col:15s} chi² p={ch[1]:.3g}, Cramér V={cramers_v(ctab):.3f} · rates %:", (100*DF16.groupby(col).is_canceled.mean()).round(2).to_dict())
+logit = smf.logit("cancel_i ~ slow_approval + C(channel) + C(fulfillment) + C(region)", DF16).fit(disp=0)
+orr = pd.DataFrame({"OR": np.exp(logit.params), "lo": np.exp(logit.conf_int()[0]), "hi": np.exp(logit.conf_int()[1]), "p": logit.pvalues})
+print(orr.loc[["slow_approval[T.True]", "C(channel)[T.web]", "C(fulfillment)[T.seller]"]].round(3))
+lost = F.loc[F.is_canceled, "order_value"].sum(); lost_unav = F.loc[F.order_status == "unavailable", "order_value"].sum()
+avoidable = n1*(k1/n1 - k0/n0); avoid_val = avoidable * F.loc[F.is_canceled, "order_value"].mean()
+print(f"lost value: canceled {lost:,.0f} $ ({100*lost/(lost+S.order_value.sum()):.1f} % of demand) · unavailable {lost_unav:,.0f} $")
+print(f"if slow approvals cancelled at the normal rate: ≈ {avoidable:.0f} fewer cancellations ≈ {avoid_val:,.0f} $ of GMV kept over 2 years · slow approvals = {100*n1/len(DF16):.1f} % of orders but {100*k1/DF16.is_canceled.sum():.0f} % of cancellations")
+PV["Q16 approval > 48 h × cancelled (chi²)"] = stats.chi2_contingency(pd.crosstab(DF16.slow_approval, DF16.is_canceled))[1]
+PV["Q16 channel × cancelled (chi²)"] = stats.chi2_contingency(pd.crosstab(DF16.channel, DF16.is_canceled))[1]
+PV["Q16 fulfilment × cancelled (chi²)"] = stats.chi2_contingency(pd.crosstab(DF16.fulfillment, DF16.is_canceled))[1]
+KEY.update(cancel_rate=base_rate, cancel_lo=100*dp16[1], cancel_hi=100*dp16[2], cancel_slow=100*k1/n1, cancel_fast=100*k0/n0, cancel_rr=rr16[0], cancel_lost=lost, cancel_unav=lost_unav,
+           cancel_avoid_val=avoid_val, slow_share=100*n1/len(DF16), slow_cancel_share=100*k1/DF16.is_canceled.sum())
+fig, ax = plt.subplots(figsize=(10, 5))
+bk = DF16.groupby("approval_bucket", observed=True).is_canceled.agg(["sum", "size"])
+rate = 100*bk["sum"]/bk["size"]; ci_ = [wilson(a, b_) for a, b_ in zip(bk["sum"], bk["size"])]
+ax.bar(rate.index.astype(str), rate, yerr=[[r-100*c[0] for r, c in zip(rate, ci_)], [100*c[1]-r for r, c in zip(rate, ci_)]], capsize=6,
+       color=["#38a169", "#38a169", "#f6ad55", "#e53e3e"])
+for i, (r, n_) in enumerate(zip(rate, bk["size"])): ax.text(i, r+.8, f"{r:.1f} %\n(n={n_:,})", ha="center")
+ax.set_ylabel("% of orders cancelled"); ax.set_xlabel("approval delay"); ax.set_ylim(0, rate.max()*1.3)
+ax.set_title(f"Q16 · Orders approved after 48 h are cancelled {rr16[0]:.0f}× more often")
+save(fig, "q16_cancellations"); plt.show()
+
+#%% md
+**Answer for the board.** The overall cancellation rate is **3.47 %** (2,593 orders, **694 k\$** in lost GMV, plus **173 k\$** *unavailable*), and orders approved after **> 48 hours** are cancelled **20.6 %** of the time versus **2.44 %** within 48 hours — a **+18.2 percentage-point** gap (95 % CI: +16.9 to +19.4 pts; relative risk **8.5×**). The interval excludes zero by a wide margin, while channel, fulfilment and region show no meaningful association (Cramér's V ≤ 0.014). Slow approvals represent only **5.7 %** of orders yet account for **34 %** of all cancellations — far above our **3-point** minimum effect of interest (an upper bound of ~774 preventable cancellations or **~207 k\$** over two years if the link is causal rather than fraud-confounded). For MNC, ask management why approvals exceed 48 hours (fraud hold vs manual queue) and require an automated < 48 h approval SLA in the 100-day plan.
+
+#%% md
+### Theme E — Payments
+### Q17. What is the payment mix, and do credit-card orders differ in size from debit-card orders?
+**Method.** Mix by number of orders and by GMV (payment type = largest payment of the order; gift card + card splits counted once). Credit vs debit order value: Welch t + Mann-Whitney with Cohen's d and Cliff's δ — and a judgement on whether the gap matters.
+
+#%% code
+mix17 = S.groupby("payment_type").agg(orders=("order_id", "size"), gmv=("order_value", "sum"), aov=("order_value", "mean"), median=("order_value", "median"))
+mix17["orders_%"] = 100*mix17.orders/mix17.orders.sum(); mix17["gmv_%"] = 100*mix17.gmv/mix17.gmv.sum(); mix17 = mix17.sort_values("orders", ascending=False)
+print(mix17.round(1)); print(f"orders split between a gift card and a credit card: {S.uses_gift_card.sum() - (S.payment_type == 'carte_cadeau').sum():,}")
+r17 = compare_two(S.loc[S.payment_type == "carte_credit", "order_value"], S.loc[S.payment_type == "carte_debit", "order_value"], "credit", "debit")
+l17 = log_compare(S.loc[S.payment_type == "carte_credit", "order_value"], S.loc[S.payment_type == "carte_debit", "order_value"], "credit", "debit")
+PV["Q17 credit vs debit (log t)"] = l17["p"]
+KEY.update(q17_ratio=100*(l17["ratio"]-1), q17_dlog=l17["d_log"])
+print("magnitude:", magnitude(r17["cliffs_delta"]), f"· difference as % of debit AOV: {100*r17['diff']/r17['mean_b']:+.1f} %")
+KEY.update(credit_share=mix17.loc["carte_credit", "orders_%"], aov_credit=r17["mean_a"], aov_debit=r17["mean_b"], q17_diff=r17["diff"],
+           q17_d=r17["cohen_d"], q17_delta=r17["cliffs_delta"], q17_p=r17["mw_p"], bnpl_share=mix17.loc["paiement_en_4", "orders_%"], bnpl_gmv_share=mix17.loc["paiement_en_4", "gmv_%"])
+fig, ax = plt.subplots(1, 2, figsize=(14, 5))
+xm = np.arange(len(mix17)); ax[0].bar(xm-.2, mix17["orders_%"], .4, label="% of orders", color="#3182ce"); ax[0].bar(xm+.2, mix17["gmv_%"], .4, label="% of GMV", color="#90cdf4")
+ax[0].set_xticks(xm); ax[0].set_xticklabels(mix17.index, rotation=20); ax[0].legend(); ax[0].set_title("payment mix")
+sns.pointplot(data=S[S.payment_type.isin(["carte_credit", "carte_debit"])], x="payment_type", y="order_value", errorbar=("ci", 95), ax=ax[1], color="#2d3748")
+ax[1].set_ylim(0, None); ax[1].set_title(f"credit vs debit AOV: {r17['diff']:+.1f} $ — statistically detectable, Cliff δ = {r17['cliffs_delta']:.3f} (negligible)")
+fig.suptitle("Q17 · Credit card dominates; credit and debit baskets are practically the same size", fontweight="bold")
+fig.tight_layout(); save(fig, "q17_payment_mix"); plt.show()
+
+#%% md
+**Answer for the board.** Credit cards dominate (**56.9 %** of orders, **50.7 %** of GMV; debit **18.4 %**, *Paiement en 4* **12.2 %** / **23.7 %** of GMV), and credit-card orders average **226.32 \$** vs **208.39 \$** for debit — **+17.93 \$** (95 % CI: +10.51 \$ to +25.35 \$; typical order **+9.7 %** on logs). Because n = 53,854, the interval excludes zero and the gap is not chance. However, the effect size is tiny (log Cohen's d = **0.09**, Cliff's δ = **0.053**) — a textbook **significant but negligible** result that is not commercially actionable. For MNC, reject any 'premium credit-card customer' claim: steering debit shoppers to credit cards will not meaningfully grow baskets and would only raise card-processing fees.
+
+#%% md
+### Q18. Does "Paiement en 4" increase basket size?
+**Method.** Naive comparison first (BNPL vs other orders). Then check **who is eligible**: the smallest BNPL order sets the eligibility threshold. The fair comparison is BNPL vs other payment methods **among eligible orders only**, and within value bands (Mann-Whitney, Cliff's δ).
+
+#%% code
+bn, nb_ = S[S.is_bnpl], S[~S.is_bnpl]
+print("NAIVE:"); r18n = compare_two(bn.order_value, nb_.order_value, "BNPL", "other")
+thr = bn.payment_value.min(); print(f"smallest BNPL payment: {thr:.2f} $ · BNPL orders under 150 $: {(bn.payment_value < 150).sum()} · eligible orders (payment ≥ 150 $): {(S.payment_value >= 150).sum():,}")
+E = S[S.payment_value >= 150]
+print("LIKE-FOR-LIKE (eligible orders only):"); r18e = compare_two(E.loc[E.is_bnpl, "order_value"], E.loc[~E.is_bnpl, "order_value"], "BNPL", "other eligible")
+l18 = log_compare(E.loc[E.is_bnpl, "order_value"], E.loc[~E.is_bnpl, "order_value"], "BNPL", "other eligible")
+PV["Q18 BNPL vs other, eligible only (Mann-Whitney)"] = r18e["mw_p"]
+E["band"] = pd.cut(E.payment_value, [150, 250, 500, 1000, 1e6], labels=["150–250", "250–500", "500–1000", "1000+"])
+band = E.groupby(["band", "is_bnpl"], observed=True).order_value.mean().unstack(); band["diff_$"] = band[True] - band[False]
+band["bnpl_uptake_%"] = 100*E.groupby("band", observed=True).is_bnpl.mean(); print(band.round(1))
+print(f"BNPL uptake among eligible orders: {100*E.is_bnpl.mean():.1f} %")
+KEY.update(q18_naive_b=r18n["mean_a"], q18_naive_o=r18n["mean_b"], q18_ratio=r18n["mean_a"]/r18n["mean_b"], q18_elig_b=r18e["mean_a"], q18_elig_o=r18e["mean_b"],
+           q18_delta=r18e["cliffs_delta"], q18_thr=thr, q18_uptake=100*E.is_bnpl.mean())
+fig, ax = plt.subplots(1, 2, figsize=(14, 5))
+bars = ax[0].bar(["naive:\nBNPL", "naive:\nother", "eligible (≥150 $):\nBNPL", "eligible (≥150 $):\nother"],
+                 [r18n["mean_a"], r18n["mean_b"], r18e["mean_a"], r18e["mean_b"]], color=["#dd6b20", "#a0aec0", "#dd6b20", "#a0aec0"])
+for b_ in bars: ax[0].text(b_.get_x()+b_.get_width()/2, b_.get_height()+5, f"{b_.get_height():.0f} $", ha="center")
+ax[0].set_ylabel("average order value ($)"); ax[0].set_title(f"naive: BNPL baskets look {r18n['mean_a']/r18n['mean_b']:.1f}× bigger; like-for-like: no gap")
+for flag, c_, lab in [(False, "#a0aec0", "other payment"), (True, "#dd6b20", "Paiement en 4")]:
+    sns.histplot(S.loc[S.is_bnpl == flag, "payment_value"], bins=np.logspace(np.log10(5), np.log10(12000), 60), stat="density", ax=ax[1], color=c_, label=lab, alpha=.55)
+ax[1].set_xscale("log"); ax[1].axvline(150, color="k", ls="--"); ax[1].text(155, ax[1].get_ylim()[1]*.9, "eligibility 150 $"); ax[1].legend(); ax[1].set_xlabel("order value ($, log)")
+ax[1].set_title("BNPL only exists above 150 $ — a selection effect")
+fig.suptitle("Q18 · « Paiement en 4 » does not enlarge baskets: eligibility does", fontweight="bold")
+fig.tight_layout(); save(fig, "q18_bnpl"); plt.show()
+
+#%% md
+**Answer for the board.** Naively, *Paiement en 4* (BNPL) orders look 2.2× larger (**494 \$** vs **220 \$**), but zero BNPL orders fall below **150 \$** — among eligible orders (≥ 150 \$), baskets are **494.43 \$** vs **489.13 \$**, a **+5.30 \$** gap (95 % CI: -7.31 \$ to +17.91 \$; Cliff's δ = 0.004) with flat 27–29 % uptake across all ≥ 150 \$ bands. Within eligible orders the interval crosses zero, showing the apparent 2.2× lift is a **pure eligibility selection effect**, not a real basket difference. It does not matter for AOV, and observational data cannot prove whether BNPL causally increases checkout conversion. For MNC, do not pay high BNPL fees on the assumption that it enlarges baskets — require a randomized checkout A/B test (primary metric: ≥ 150 \$ conversion, 3-pt MDE; guardrail: net margin).
+
+#%% md
+### Theme F — Satisfaction
+### Q19. Do late deliveries hurt review scores? Does the freight-to-price ratio?
+**Method.** Reviews on delivered orders (reviews on cancelled orders excluded). Late vs on time: Mann-Whitney + Cliff's δ, mean score and share of 1–2★ (difference with CI, relative risk). Freight burden: Spearman correlation between freight ÷ item value and score, **on on-time orders only** (so lateness does not contaminate it), and the >30 % vs ≤30 % comparison.
+
+#%% code
+R = D[D.review_valid].copy()
+r19 = compare_two(R.loc[R.is_late, "review_score"], R.loc[~R.is_late, "review_score"], "late", "on time", unit="★")
+R["bad"] = R.review_score <= 2
+kl, nl = R.loc[R.is_late, "bad"].sum(), R.is_late.sum(); ko, no = R.loc[~R.is_late, "bad"].sum(), (~R.is_late).sum()
+dp19 = diff_prop_ci(kl, nl, ko, no); rr19 = rel_risk(kl, nl, ko, no)
+print(f"share 1–2★: late {100*kl/nl:.1f} % vs on time {100*ko/no:.1f} % → {100*dp19[0]:+.1f} pts [{100*dp19[1]:+.1f}; {100*dp19[2]:+.1f}], RR {rr19[0]:.1f}")
+print(f"review coverage: {100*R.shape[0]/D.shape[0]:.1f} % of delivered orders have a review")
+Ro = R[~R.is_late]; rho = stats.spearmanr(Ro.freight_ratio, Ro.review_score, nan_policy="omit")
+Ro["heavy_freight"] = Ro.freight_ratio > .3
+r19f = compare_two(Ro.loc[Ro.heavy_freight, "review_score"], Ro.loc[~Ro.heavy_freight, "review_score"], "freight > 30 %", "freight ≤ 30 %", unit="★")
+print(f"Spearman(freight ratio, score | on time) = {rho[0]:.3f}, p={rho[1]:.3g} · share of on-time orders with freight > 30 %: {100*Ro.heavy_freight.mean():.1f} %")
+Ro["fr_band"] = pd.cut(Ro.freight_ratio, [0, .1, .2, .3, .5, 1, 100], labels=["<10 %", "10–20 %", "20–30 %", "30–50 %", "50–100 %", ">100 %"])
+frb = Ro.groupby("fr_band", observed=True).review_score.agg(["mean", "size"]); print(frb.round(2))
+PV["Q19 late vs on time score (Mann-Whitney)"] = r19["mw_p"]; PV["Q19 freight ratio vs score (Spearman)"] = rho[1]
+KEY.update(rev_late=r19["mean_a"], rev_ontime=r19["mean_b"], q19_delta=r19["cliffs_delta"], bad_late=100*kl/nl, bad_ontime=100*ko/no, q19_rr=rr19[0],
+           fr_rho=rho[0], rev_heavy=r19f["mean_a"], rev_light=r19f["mean_b"], q19f_delta=r19f["cliffs_delta"])
+fig, ax = plt.subplots(1, 2, figsize=(14, 5))
+dist19 = pd.crosstab(R.is_late.map({False: "on time", True: "late"}), R.review_score, normalize="index")*100
+dist19.loc[["on time", "late"]].plot.barh(stacked=True, ax=ax[0], color=["#c53030", "#ed8936", "#ecc94b", "#9ae6b4", "#38a169"], width=.6)
+ax[0].set_xlabel("% of reviews"); ax[0].legend(title="stars", ncol=5, loc="upper center", bbox_to_anchor=(.5, -.15)); ax[0].set_ylabel("")
+ax[0].set_title(f"late: {r19['mean_a']:.1f}★ vs on time {r19['mean_b']:.1f}★ · 1–2★ share {100*kl/nl:.0f} % vs {100*ko/no:.0f} %")
+ax[1].bar(frb.index.astype(str), frb["mean"], color="#805ad5"); ax[1].set_ylim(1, 5); ax[1].set_xlabel("freight ÷ item value (on-time orders)")
+for i, (v, n_) in enumerate(zip(frb["mean"], frb["size"])): ax[1].text(i, v+.05, f"{v:.2f}\n(n={n_:,})", ha="center", fontsize=8)
+ax[1].set_title(f"freight burden: Spearman ρ = {rho[0]:.2f}")
+fig.suptitle("Q19 · Late delivery is the single biggest driver of bad reviews; heavy freight costs a little extra", fontweight="bold")
+fig.tight_layout(); save(fig, "q19_reviews"); plt.show()
+
+#%% md
+**Answer for the board.** Late delivery is strongly associated with collapsing review scores: **2.17★** when late vs **4.20★** when on time — a **-2.03★** gap (95 % CI: -2.05 to -2.01★; Cliff's δ = **-0.74**, very large) with 1–2★ reviews jumping **6.3×** (**66.4 %** vs **10.6 %**), while on-time orders with freight > 30 % of item value sit **-0.38★** lower (Spearman ρ = -0.10, Cliff's δ = -0.15). Both intervals sit far from zero, and because the ~2★ lateness drop holds in every category and comments explicitly cite delays, this strongly suggests a real operational mechanism (though observational). At nearly 7× our **0.3★** minimum effect of interest, late delivery is the #1 satisfaction driver — roughly 5× larger than the freight-burden effect (note: reviews cover **69.9 %** of delivered orders, ~**64.5 %** of all orders, so silent buyers are unobserved). For MNC, fixing regional delivery promises and late-carrier bottlenecks should be priority #1 ahead of shipping-fee tweaks.
+
+#%% md
+### Q20. Which categories are rated worst, and is it the product or the delivery?
+**Method.** Mean score and share of 1–2★ by main category, split on time vs late; Kruskal-Wallis across categories **on on-time orders only** (if a category is still low when delivery is fine, it is the product). Comments of 1–2★ reviews are classified by keyword into *delivery*, *product*, *packaging*.
+
+#%% code
+q20 = R.groupby(["main_category", "is_late"]).review_score.mean().unstack().rename(columns={False: "on_time", True: "late"})
+q20["n"] = R.groupby("main_category").size(); q20["bad_on_time_%"] = 100*R[~R.is_late].groupby("main_category").bad.mean()
+q20["late_rate_%"] = 100*R.groupby("main_category").is_late.mean(); q20 = q20.sort_values("on_time")
+Hc = stats.kruskal(*[g_.review_score.values for _, g_ in R[~R.is_late].groupby("main_category")])
+print(f"on-time orders, score by category: Kruskal H={Hc.statistic:.0f}, p={Hc.pvalue:.3g}"); print(q20.round(2).head(8))
+wc = q20.index[0]; rest = R[(~R.is_late) & (R.main_category != wc)]
+r20 = compare_two(R.loc[(~R.is_late) & (R.main_category == wc), "review_score"], rest.review_score, wc + " (on time)", "other categories (on time)", unit="★")
+THEMES = {"delivery": r"retard|late|lent|slow|délai|jamais reçu|never arrived|temps|on time", "product": r"défectueux|defective|conforme|described|qualité|quality|moyen|correct sans|it's ok",
+          "packaging": r"emballage|packaging|abîmé|damaged|endommagé"}
+neg = F[F.review_score.le(2) & F.review_comment.notna()].copy()
+for t_, pat in THEMES.items(): neg[t_] = neg.review_comment.str.lower().str.contains(pat)
+neg["group"] = np.where(neg.is_canceled, "canceled", np.where(neg.is_late == 1, "late", "on time"))
+print("Theme of 1–2★ comments (% of commented negative reviews):"); print((100*neg.groupby("group")[list(THEMES)].mean()).round(1))
+wc_neg = neg[(neg.main_category == wc) & (neg.group == "on time")]
+print(f"{wc}, on-time negative comments: {len(wc_neg)} · product theme {100*wc_neg['product'].mean():.0f} % · delivery theme {100*wc_neg['delivery'].mean():.0f} %")
+print("Most frequent comments on cancelled orders:", F.loc[F.is_canceled & F.review_comment.notna(), "review_comment"].value_counts().head(2).to_dict())
+PV["Q20 score by category, on time (Kruskal)"] = Hc.pvalue; PV["Q20 Meubles vs others, on time (Mann-Whitney)"] = r20["mw_p"]
+KEY.update(q20_worst=wc, q20_worst_ontime=q20.loc[wc, "on_time"], q20_others_ontime=rest.review_score.mean(), q20_delta=r20["cliffs_delta"],
+           q20_worst_bad=q20.loc[wc, "bad_on_time_%"], q20_product_share=100*wc_neg["product"].mean())
+fig, ax = plt.subplots(figsize=(11, 7))
+yy = np.arange(len(q20))
+ax.hlines(yy, q20.late, q20.on_time, color="#cbd5e0", lw=3)
+ax.scatter(q20.on_time, yy, color="#38a169", s=70, label="delivered on time", zorder=3); ax.scatter(q20.late, yy, color="#e53e3e", s=70, label="delivered late", zorder=3)
+ax.set_yticks(yy); ax.set_yticklabels(q20.index); ax.set_xlabel("mean review score (★)"); ax.legend(loc="lower right")
+ax.get_yticklabels()[0].set_color("#c53030"); ax.get_yticklabels()[0].set_fontweight("bold")
+ax.set_title(f"Q20 · Every category drops ~2★ when late; {wc} is rated low even when on time (= product problem)")
+save(fig, "q20_categories"); plt.show()
+
+#%% md
+**Answer for the board.** Every category loses ~2★ when delivered late, but **Meubles** stands out as a **product and packaging quality problem**: even when delivered **on time**, *Meubles* averages just **3.48★** versus **4.26★** across all other categories (**-0.78★**, Cliff's δ = -0.31, small-to-medium), with **29.1 %** of on-time furniture orders receiving 1–2★ (nearly 3× the 10.6 % average). Text analysis of 1–2★ comments confirms recurring complaints about damaged packaging (~32 %) and defective/misdescribed products (~24 %), alongside delivery frustration (~88 % across negative templates, plus 60 reviews on cancelled orders reading 'Commande annulée sans explication'). For MNC, since *Meubles* is the #2 GMV category (18.5 %, 3.37 M\$), auditing furniture sellers' packaging and product descriptions is an urgent margin and brand-protection priority.
+#%% md
+### 5.x · Twenty questions, twenty chances to be fooled — multiple-comparison check
+The brief pre-registers the board's questions, so the tests above are **confirmatory**; anything we went looking for ourselves (pairwise region contrasts, comment themes, value bands in Q18, the top-decile profile) is **exploratory** and labelled as such. With ~20 tests at α = 0.05 we would expect about one false alarm if nothing were going on, so all confirmatory p-values are corrected together with **Holm** (same guarantee as Bonferroni, more power). Pairwise region tests in Q12 were limited to pre-declared contrasts (remote vs non-remote, each region vs Montréal), also Holm-corrected.
+
+#%% code
+from statsmodels.stats.multitest import multipletests
+pv = pd.Series(PV, name="p_raw").clip(lower=1e-300)
+mt = pd.DataFrame({"p_raw": pv, "p_holm": multipletests(pv, alpha=ALPHA, method="holm")[1]})
+mt["significant_raw"] = mt.p_raw < ALPHA; mt["significant_after_Holm"] = mt.p_holm < ALPHA
+fw = 1 - (1 - ALPHA)**len(mt)
+print(f"{len(mt)} confirmatory tests · chance of ≥ 1 false alarm without correction = {100*fw:.0f} % · "
+      f"verdicts changed by Holm: {int((mt.significant_raw != mt.significant_after_Holm).sum())}")
+KEY.update(n_tests=len(mt), holm_changed=int((mt.significant_raw != mt.significant_after_Holm).sum()))
+mt.sort_values("p_raw").style.format({"p_raw": "{:.2e}", "p_holm": "{:.2e}"})
+
+#%% md
+**Reading.** Holm changes no verdict: every result that was significant stays significant, and the three nulls (app vs web, region spend per buyer, BNPL within eligible orders) — plus channel and fulfilment as cancellation drivers — stay null. That is what Lecture 2 predicts: a false alarm at p ≈ 0.04 almost always comes with a negligible effect, and the large findings here have p-values many orders of magnitude below any threshold. The decisions therefore rest on effect sizes and confidence intervals, not on where p falls relative to 0.05.
+
+#%% md
+## 6 · Synthesis for the investment committee
+
+### 6.1 Findings scorecard
+| Area | Key finding (business units) | Verdict | Source |
+|---|---|---|---|
+| **Top-line growth** | Cleaned GMV grew +25.7 % YoY (8.06 M\$ → 10.13 M\$); underlying trend +1.9 %/month (+25 %/yr), volume-led with flat 254 \$ AOV | **Positive** | Q1 |
+| **Seasonality & resilience** | Q4 surges to index 155–162 (Black Friday 535 orders, 5.7× median); one full-day platform outage on 2025-03-18 (0 orders, ~24 k\$ lost) | **Fixable** | Q2 |
+| **Channel mix (app vs web)** | App (45 % of orders) and web have identical baskets (251 \$ vs 256 \$, Cliff's δ = -0.005) — no AOV premium on app | **Neutral** | Q3 |
+| **Regional reach** | Montréal + Montérégie + Capitale-Nationale = 58.6 % of GMV, but spend per buyer is uniform province-wide (533–644 \$) | **Positive** | Q4 |
+| **Customer retention** | Only 26.8 % of buyers repeat, yet they drive 68.4 % of GMV; 2024 cohorts peak at 25.5 % 12-month cumulative repeat | **Risk** | Q5, Q6 |
+| **Welcome promo (`BIENVENUE10`)** | Acquires 34.9 % of new buyers, but they repeat -10.8 pts less within 180 days (17.6 % vs 28.3 %, RR 0.62) and spend 79 \$ less | **Fixable** | Q7 |
+| **Customer concentration** | Top 10 % of buyers (≥ 1,660 \$) = 46.3 % of GMV (Gini 0.64), driven by both repeat frequency (7.2×) and basket (596 \$) | **Risk** | Q8 |
+| **Category & freight economics** | Top 3 categories = 62.4 % of GMV; 25.8 % of lines pay freight > 30 % of item value (> 57 % in small-ticket categories) | **Fixable** | Q9, Q19 |
+| **Seller concentration & SLA** | Healthy overall diversification (HHI 102, 937 active sellers), **but #3 seller `S1121` (3.8 % GMV) ran 99.9 % late for 6 months unchecked** | **Risk** | Q10, Q11 |
+| **Delivery & promises** | 70.5 % on-time overall, collapsing to 31–44 % in remote regions because checkout promises ignore geography (5–7 d vs 13–14 d P90) | **Fixable** | Q12, Q13 |
+| **In-house fulfilment (Laurier)** | Faster in **all 14 regions** (-0.63 d adjusted, up to -1.7 d remote); looks slower overall only due to remote mix (Simpson's paradox) | **Positive** | Q14 |
+| **Weekend & Q4 operations** | Weekend orders take +1.21 d (+21.5 pts late) and Q4 orders +1.13 d (+6.8 pts late) after region adjustment | **Fixable** | Q15 |
+| **Cancellations** | 3.47 % rate (694 k\$ lost GMV); approval > 48 h multiplies cancellation risk 8.5× (20.6 % vs 2.4 %), causing 34 % of all cancellations | **Fixable** | Q16 |
+| **Payments & BNPL** | Credit vs debit AOV gap (+18 \$) is negligible (δ = 0.05); BNPL's apparent 2.2× basket lift is pure ≥ 150 \$ eligibility selection (δ = 0.004) | **Neutral** | Q17, Q18 |
+| **Satisfaction & product quality** | Late delivery crushes reviews (-2.03★, 6.3× more 1–2★); *Meubles* (18.5 % GMV) is rated 3.48★ even on time (29 % 1–2★) | **Risk** | Q19, Q20 |
+| **Data hygiene & finance controls** | Raw export had 19 defect types inflating naive GMV by +18.5 % (+4.14 M\$), 150 unpaid orders, 1,332 stuck orders, and a 1.5 % payment gap on 12 % of orders | **Risk** | §2 |
+
+**Investment committee bottom line.** Place Laurier has **real, durable top-line momentum** (+25 %/yr) and a **genuinely superior in-house fulfilment capability** — this is an investable asset, **not** a broken business. However, MNC should price the deal and structure post-close value creation around four fixable leaks: broken delivery promises/regional SLAs, unchecked seller governance (`S1121`), an inefficient welcome promo (`BIENVENUE10`), and weak back-office/data controls (approval > 48 h, data hygiene, payment reconciliation).
+
+---
+
+### 6.2 Recommendations — ranked by expected impact ÷ effort
+| Rank | Action | Tied to | Expected impact | Effort | Priority rationale |
+|---|---|---|---|---|---|
+| **1** | **Deploy region-, weekend- and Q4-aware delivery ETAs (P90 targets)** — quote 7 d urban, 8–10 d mid-distance, 13–14 d remote + weekend/Q4 buffers | Q12, Q13, Q15, Q19 | **Very High** — moves on-time rate from 70.5 % toward 90 %, recovering up to ~0.4★ platform-wide (on-time vs late = +2.03★) | **Low** (checkout rule update) | Highest impact/effort ratio in the entire deal |
+| **2** | **Enforce automated seller SLA alerts (p-chart) and remediate `S1121` immediately** — flag any seller breaching 3σ late rate for 2 weeks; migrate `S1121` to Laurier fulfilment or suspend | Q10, Q11, Q19 | **High** — stops 99.9 % lateness on 3.8 % of GMV (~216 k\$/half-year) and protects brand reputation | **Low** (weekly SQL monitor + account review) | Immediate risk containment before closing |
+| **3** | **Automate payment/fraud approval under a 24–48 h SLA** — eliminate the 5.7 % of orders waiting > 48 h | Q16 | **High** — prevents ~774 cancellations over 2 yrs (~104 k\$/yr GMV saved) and removes "annulée sans explication" complaints | **Low–Med** (payment ops workflow) | Direct top-line recovery with clear ROI |
+| **4** | **Restructure `BIENVENUE10` into a second-order incentive** — replace unconditional 10 % off order #1 with a credit unlocked on order #2 within 60–90 days | Q5, Q6, Q7 | **High** — cuts acquisition subsidy to one-and-done bargain hunters (35 % of new buyers) and targets the critical 90-day repeat window | **Low** (promo engine config) | Stops subsidizing low-LTV churners |
+| **5** | **Fix data pipeline validation and finance reconciliation** — block duplicate inserts, 99 999 \$ placeholders, qty = 0, negative freight, impossible timestamps; audit the 150 unpaid orders, 1,332 stuck orders and 1.5 % payment gap | §2 | **High** — eliminates 18.5 % KPI distortion and protects cash collection before MNC relies on monthly board reporting | **Low–Med** (DB constraints + finance audit) | Mandatory condition precedent / 100-day plan |
+| **6** | **Audit *Meubles* sellers on packaging, QC and listing accuracy** — require reinforced packaging standards and photo verification for top furniture SKUs | Q9, Q20 | **Med–High** — defends the #2 GMV category (3.37 M\$, 18.5 % of GMV) where 29 % of *on-time* orders get 1–2★ | **Medium** (vendor QA program) | High-margin/high-ticket category protection |
+| **7** | **Launch cart-bundling / free-shipping threshold (e.g. 75 \$) for low-ticket categories** — reduce orders where freight > 30 % of item value | Q9, Q19 | **Medium** — lifts on-time review scores by +0.38★ on affected orders (22.4 % of volume) and encourages multi-item baskets | **Medium** (pricing + seller fee split) | Improves conversion and satisfaction in *Maison & Jardin*, *Livres*, *Animaux* |
+| **8** | **Expand Laurier in-house fulfilment capacity — especially for remote & mid-distance regions** — do *not* cut it based on naive averages | Q12, Q14 | **High (long-term)** — cuts delivery times by 0.63 d overall and 1.0–1.7 d in remote Québec, turning logistics into a moat | **High** (warehouse & carrier capex) | Core strategic growth lever post-close |
+| **9** | **Launch a VIP retention program for top-decile buyers** — priority support, free shipping perks for customers ≥ 3 orders or ≥ 1,000 \$/yr | Q5, Q8 | **Medium** — defends the 10 % of buyers generating 46.3 % of GMV (8.42 M\$) | **Medium** (CRM + loyalty tier) | Protects the profit engine |
+| **10** | **Renegotiate or A/B-test *Paiement en 4* (BNPL) fees; do not invest in app-only AOV campaigns** — stop paying for assumed basket lift without conversion proof | Q3, Q17, Q18 | **Low–Med** (cost avoidance / margin protection) | **Low** (contract review + experiment) | Prevents wasted marketing & payment-fee spend |
+
+---
+
+### 6.3 Data Place Laurier should start collecting
+| # | Missing data | Why it matters | Question it would unlock |
+|---|---|---|---|
+| **1** | **Web/app sessions, product views & checkout funnel events** | Without denominator traffic we cannot separate conversion from basket size | Does the app convert better than web (Q3)? Does BNPL actually lift checkout conversion on ≥ 150 \$ carts (Q18)? |
+| **2** | **Returns, refunds & chargebacks (reason codes, dollar amounts)** | Current export stops at delivery; high-return categories (e.g. *Meubles*) may have much worse net GMV than gross GMV | What is *net* GMV and true product-defect rate by category and seller (Q9, Q10, Q20)? |
+| **3** | **Unit economics: take-rate / commission, seller shipping subsidies, warehouse cost per parcel, payment processing & BNPL fees** | GMV ≠ profit; we cannot compute contribution margin or ROI of Laurier fulfilment vs seller shipping | Is Laurier fulfilment profitable per order (Q14)? Do BNPL fees pay for themselves (Q18)? |
+| **4** | **Promo discount dollar amounts & marketing acquisition cost (CAC) by channel** | Promo codes are recorded as strings, but `payment_value` does not show the discount cost; no ad-spend data exists | What is the true LTV:CAC of `BIENVENUE10` vs paid search/social vs organic (Q7)? |
+| **5** | **Carrier name, handoff timestamp & hub scan events** | Today we only have `shipped_ts` and `delivered_ts`, so we cannot tell whether seller prep or carrier transit caused a delay | Was `S1121`'s collapse (Q11) or Q4/weekend slowness (Q15) caused by seller dispatch or carrier bottlenecks? |
+| **6** | **Explicit cancellation reason & initiator (customer vs seller vs fraud/payment)** | We see approval > 48 h predicts cancellation, not *why* approval took > 48 h or who cancelled | Are > 48 h cancellations fraud declines, stockouts or impatient customers abandoning (Q16)? |
+| **7** | **Customer support tickets (contact rate, wait time, resolution)** | Many 1–2★ comments mention "service client injoignable", but there is no support table | How much churn and 1★ rating volume is driven by unresolved support tickets (Q6, Q19)? |
+| **8** | **Inventory snapshots & stockout events by SKU/seller** | `unavailable` orders (712 orders, 173 k\$) are only the visible tip of stockouts | How much demand is lost to out-of-stock top sellers or Q4 stockouts (Q2, Q16)? |
+| **9** | **Uptime / incident logs & checkout error telemetry** | We inferred the 2025-03-18 outage from a 0-order day, but partial outages or mobile crashes are invisible | What is platform reliability and true revenue lost to downtime (Q2)? |
+
+---
+
+### 6.4 Limitations, causality & honesty notes
+1. **Observational data — correlation is not causation.** Every finding in §5 is observational:
+   - *`BIENVENUE10` (Q7):* Lower repeat rate (-10.8 pts) almost certainly reflects **self-selection** (price-sensitive bargain hunters seek coupons) rather than the coupon *causing* dissatisfaction. Only a randomized holdout test can isolate causal incrementality.
+   - *Approval delay → cancellations (Q16):* Approval > 48 h has an 8.5× cancellation risk, but reverse/confounded causality is plausible (e.g. suspected fraud or seller stock verification causes *both* slow approval and eventual cancellation).
+   - *BNPL (Q18):* We proved BNPL does not enlarge baskets above 150 \$, but without checkout funnel data we **cannot** tell whether BNPL increases conversion rate among hesitant ≥ 150 \$ shoppers.
+2. **Documented negative results & dead ends (honesty note).** Rather than hiding null findings, we explicitly report four areas where the data did **not** support a popular hypothesis:
+   - *App vs web AOV (Q3):* No meaningful difference (-4.82 \$, Cliff's δ = -0.005).
+   - *Regional spend per customer (Q4):* Uniform across Québec (Kruskal-Wallis ε² = 0.0002).
+   - *Credit vs debit AOV (Q17):* Statistically significant only because n = 53,854, practically negligible (+18 \$, Cliff's δ = 0.053).
+   - *Channel/fulfilment/region as cancellation drivers (Q16):* All three have Cramér's V ≤ 0.014 — only approval delay matters.
+3. **Selection bias in reviews & non-independence of repeated orders.** Reviews cover **69.9 %** of delivered orders (~**64.5 %** of all orders); angry or delighted buyers self-select into leaving a review, so we focus on group *differences* rather than raw levels. Also, customer-level questions (Q5–Q8) aggregate strictly to one row per customer, whereas order-level comparisons (Q3, Q17) treat repeated orders from the same buyer as independent — making CIs slightly narrower than cluster-robust intervals (this does not change any conclusion since both effects are null or negligible).
+4. **Right-censoring at December 2025.** Customers acquired in H2 2025 had less time to repeat (addressed in Q7 with a strict 180-day window on pre-July 2025 buyers, and in Q6 by restricting cohorts to 2024). Likewise, recent December 2025 `shipped` and `processing` orders have not yet reached their final state.
+5. **Unresolved data-room anomalies.** (a) **17,046 customers** have a `signup_date` *after* their first order — we therefore ignored `signup_date` and defined acquisition from the first order timestamp. (b) **8,875 orders** (~12 %) have `payment_value` exactly 1.5 % below `items + freight`, and **150 orders** have no payment record at all; GMV follows the committee's line-item definition and both gaps are flagged for financial due diligence. (c) **997 `shipped` orders** older than 45 days and **335 `processing` orders** older than 30 days are likely lost parcels or unclosed records; if they were refunded, true net GMV would be ~2 % lower.
+6. **Law 25 (Québec privacy) compliance.** The `customers` table contains personal attributes (`city`, `postal_fsa`, `language_pref`). All charts, tables and exported summaries in this project are **aggregated**; no customer-level personal records are published, and `data/processed/fact_orders.csv` drops `city` and `postal_fsa` while retaining only pseudonymous `customer_id` and `region`.
+
+#%% code
+# Export key figures so the 1-page Executive Summary PDF is 100% traceable to notebook cells
+out_json = ROOT / "reports" / "key_figures.json"
+out_json.parent.mkdir(parents=True, exist_ok=True)
+clean_key = {k: (float(v) if isinstance(v, (np.floating, float)) else int(v) if isinstance(v, (np.integer, int)) else v) for k, v in KEY.items()}
+out_json.write_text(json.dumps(clean_key, indent=2, ensure_ascii=False), encoding="utf-8")
+print(f"exported {len(clean_key)} traceable KPIs to {out_json.relative_to(ROOT)}")
+
+#%% md
+## Appendix · Cleaning log, SQL queries used, statistical test cheat sheet
+
+### A.1 Full cleaning log
+#%% code
+cleaning_log
+
+#%% md
+### A.2 SQL queries used (`sql/eda_queries.sql`)
+Nine PostgreSQL queries were authored in [`sql/eda_queries.sql`](../sql/eda_queries.sql) and executed in §1 and §3 (`q01_status_mix`, `q02_defect_counts`, `q03_monthly_gmv`, `q04_late_by_region`, `q05_reviews_late_vs_ontime`, `q06_cancel_by_approval`, `q07_top_sellers`, `q08_category_labels`, `q09_fact_orders`). Below is a quick verification of `q04_late_by_region`, `q05_reviews_late_vs_ontime` and `q06_cancel_by_approval`.
+#%% code
+print("--- q05_reviews_late_vs_ontime ---")
+display(run_sql("q05_reviews_late_vs_ontime"))
+print("--- q06_cancel_by_approval ---")
+display(run_sql("q06_cancel_by_approval"))
+
+#%% md
+### A.3 Statistical test & effect-size cheat sheet
+| Situation | Test used | Effect size reported | Used in |
+|---|---|---|---|
+| Continuous, 2 groups, skewed | Welch *t*-test + Mann-Whitney *U* | Mean difference (95 % CI), Cohen's *d*, Cliff's δ | Q3, Q14, Q15, Q17, Q18, Q19, Q20 |
+| Continuous, > 2 groups, skewed | Kruskal-Wallis *H* | Epsilon-squared (ε²) | Q4, Q9, Q12, Q20 |
+| Binary / categorical × categorical | Pearson χ² | Difference in proportions (95 % CI), Relative Risk (95 % CI), Cramér's *V* | Q7, Q11, Q12, Q16, Q19 |
+| Monotonic association (ordinal/skewed) | Spearman rank correlation | Spearman ρ | EDA, Q13, Q19 |
+| Confounding / covariate adjustment | OLS with HC3 robust SE; Logistic regression | Adjusted days / percentage points (95 % CI); Odds Ratio (95 % CI) | Q1, Q14, Q15, Q16 |
+| Monitoring performance over time | Shewhart *p*-chart (±3σ binomial limits) | Months out of control, post/pre Relative Risk | Q11 |

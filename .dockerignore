@@ -1,0 +1,10 @@
+.venv
+.env
+__pycache__
+*.pyc
+.pytest_cache
+notebooks/01_*
+tests/ground_truth
+reports/figures
+.DS_Store
+

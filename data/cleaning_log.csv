@@ -1,0 +1,20 @@
+table,issue,rows,action
+orders,exact duplicate rows,300,dropped (order_id is unique afterwards)
+order_items,exact duplicate rows,499,dropped
+order_items,"near-duplicate line (same order_id+item_seq, one copy with placeholder price)",1,kept the copy with the real price
+order_items,unit_price placeholder 99999,24,replaced by product list_price (real prices sit at 0.92–1.03 × list price)
+order_items,quantity = 0,40,line dropped (no goods sold)
+orders,orders left without any line after dropping quantity-0 lines,23,"kept in counts; order_value = NaN, excluded from value metrics"
+order_items,negative freight_value,30,sign removed (magnitudes match normal freight)
+orders,delivered_ts earlier than shipped_ts,50,"delivered_ts set to NULL (excluded from delivery-time metrics, order still a sale)"
+customers,signup_date later than the customer's first order,17046,signup_date not used; acquisition date = first order date
+orders,status 'shipped' but never delivered after > 45 days,997,kept as sales; flagged is_stuck (likely lost parcels / status not updated)
+orders,status 'processing' after > 30 days,335,kept; flagged is_stuck; excluded from cancellation denominators
+payments,orders with no payment record,150,kept as sales (value from order lines); flagged has_payment=False for finance
+reviews,reviews on canceled orders,60,excluded from satisfaction analysis (kept for the complaint analysis)
+payments,payment_value ≠ items + freight (systematic 0.985 × value),8875,GMV kept on order lines (committee definition); gap (~1.5 %) flagged for finance
+products,"category spelling variants {'Maison et jardin': 52, 'Electronique': 49, 'ÉLECTRONIQUE': 24}",125,normalised to canonical label
+customers,"city spelling variants {'montréal': 361, 'Montreal': 359, 'Montréal ': 339, 'MONTREAL': 321}",1380,normalised to canonical label
+customers,postal_fsa missing,800,kept as NULL (region is always known)
+orders,order_approved_ts missing (orders still 'processing'),175,legitimate: not yet approved; excluded from approval-delay metrics
+orders,calendar day(s) with zero orders: ['2025-03-18'],1,kept; treated as a platform outage in Q2 (not a data error to impute)
